@@ -19,6 +19,13 @@ PROFILE_CHOICES = list(KINDLE_PROFILES.keys()) + list(PROFILE_ALIASES.keys())
 console = Console()
 
 
+def _create_batch_zip(pipeline: MangaPipeline, output_dir: Path):
+    try:
+        return pipeline.create_batch_zip(output_dir)
+    except (OSError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @click.group()
 @click.version_option(version="0.1.0", prog_name="kira")
 def cli():
@@ -48,6 +55,7 @@ def cli():
 @click.option("--max-dim", default=2400, type=int, help="Maximum image dimension limit (pixels).")
 @click.option("--keep-cbz/--no-cbz", default=True, help="Save upscaled CBZ archive alongside Kindle file.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
+@click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Show verbose output (including Real-ESRGAN tile logs).")
 def process(
@@ -70,6 +78,7 @@ def process(
     max_dim: int,
     keep_cbz: bool,
     resume: bool,
+    zip_batch: bool,
     workers: int,
     verbose: bool
 ):
@@ -113,29 +122,38 @@ def process(
 
     if inp.is_file():
         try:
-            stats = pipeline.process_item(inp, out, resume=resume)
+            stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
         except Exception as exc:
             from kira.resume import ResumeError
             if isinstance(exc, ResumeError):
                 raise click.ClickException(str(exc)) from exc
             raise
-        _print_summary([stats])
+        summary = [stats]
+        if zip_batch:
+            summary.append(_create_batch_zip(pipeline, out))
+        _print_summary(summary)
     elif inp.is_dir():
         from kira.utils import get_image_files
         direct_images = get_image_files(inp, recursive=False)
         if direct_images:
             # Single manga folder containing images directly
             try:
-                stats = pipeline.process_item(inp, out, resume=resume)
+                stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
             except Exception as exc:
                 from kira.resume import ResumeError
                 if isinstance(exc, ResumeError):
                     raise click.ClickException(str(exc)) from exc
                 raise
-            _print_summary([stats])
+            summary = [stats]
+            if zip_batch:
+                summary.append(_create_batch_zip(pipeline, out))
+            _print_summary(summary)
         else:
             # Directory containing subdirectories or archives
-            results = pipeline.process_directory(inp, out, resume=resume)
+            try:
+                results = pipeline.process_directory(inp, out, resume=resume, zip_batch=zip_batch)
+            except (OSError, RuntimeError) as exc:
+                raise click.ClickException(str(exc)) from exc
             _print_summary(results)
             failures = getattr(pipeline, "last_failures", [])
             if failures:
@@ -272,6 +290,7 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--session-name", default="kira-remote", type=str, help="Colab session name.")
 @click.option("--auto-stop/--no-stop", default=True, help="Automatically release GPU session after processing finishes.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
+@click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -291,6 +310,7 @@ def colab_run(
     session_name: str,
     auto_stop: bool,
     resume: bool,
+    zip_batch: bool,
 ):
     """Provision a remote Google Colab GPU instance and run the pipeline headlessly."""
     from kira.colab_runner import run_pipeline_on_colab
@@ -327,6 +347,7 @@ def colab_run(
         session_name=session_name,
         auto_stop=auto_stop,
         resume=resume,
+        zip_batch=zip_batch,
     )
     if not success:
         sys.exit(1)
