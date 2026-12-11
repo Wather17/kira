@@ -109,3 +109,9 @@ flowchart TD
 | **Converter** | [`kira/converter.py`](file:///home/henrique/projetos/kira/kira/converter.py) | Otimização para e-Ink via Kindle Comic Converter |
 | **Colab Runner**| [`kira/colab_runner.py`](file:///home/henrique/projetos/kira/kira/colab_runner.py) | Provisionamento e execução remota de GPU no Colab |
 | **Utils** | [`kira/utils.py`](file:///home/henrique/projetos/kira/kira/utils.py) | Ordenação natural, sanitização e suporte Rclone |
+
+### Retomada de lotes (opcional)
+
+`kira process --resume` grava o manifesto versionado em `OUTPUT/.kira/resume-manifest.json`. As unidades são itens de entrada ou volumes derivados do autoagrupamento. O manifesto identifica o conteúdo de entrada e a configuração, valida os artefatos EPUB/CBZ e grava o estado `completed` somente depois da publicação e da conferência do hash. Saídas preexistentes sem registro correspondente, alteradas, parciais ou de configuração diferente nunca são sobrescritas.
+
+Uma interrupção durante upscale/conversão exige reprocessar o item/volume inteiro; páginas temporárias não são checkpoints. No Colab, a retomada após perda do runtime depende de preservar manifesto e saídas no Drive. A gravação e o lock do Drive montado são best-effort; execute uma sessão por pasta de saída. Um lock sem heartbeat por 15 minutos pode ser retomado automaticamente. Fallback CBZ é registrado separadamente e não conta como EPUB concluído.

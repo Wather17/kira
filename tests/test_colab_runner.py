@@ -76,6 +76,16 @@ def test_remote_script_preserves_hostile_paths_literally():
     assert eval(json.dumps(hostile)) == hostile
 
 
+def test_remote_script_passes_resume_flag_only_when_enabled():
+    script = _build_remote_script_code(
+        input_path="Manga_Inputs", output_dir="Kindle_Outputs",
+        model="RealESRGAN_x4plus_anime_6B", profile="K11", output_format="EPUB",
+        tile=600, workers=2, resume=True,
+    )
+    assert "resume = True" in script
+    assert "command.append('--resume')" in script
+
+
 def test_remote_script_resolves_mydrive_variants():
     script = _build_remote_script_code(
         input_path="MyDrive/Manga",

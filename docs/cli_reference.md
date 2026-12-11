@@ -47,6 +47,7 @@ kira process [OPÇÕES]
 | `--canvas-left` / `--canvas-right` | `FLOAT` | `3.0` / `3.0` | Margens de segurança laterais do canvas, em percentual. |
 | `--keep-extracted` | `FLAG` | `False` | Manter a pasta de imagens descompactadas após o término. |
 | `--keep-cbz / --no-keep-cbz`| `FLAG` | `--keep-cbz` | Salvar uma cópia das imagens ampliadas em `.cbz` na pasta de saída. |
+| `--resume / --no-resume` | `FLAG` | `--no-resume` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
 
 ### Exemplos de Uso
 ```bash
@@ -55,6 +56,9 @@ kira process -i "./mangas/Monster_Vol_01.cbz" -o "./kindle" -p KPW5 -f EPUB
 
 # Processar pasta com vários volumes para Kindle Scribe em alta definição
 kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" -p KS -m RealESRGAN_x4plus_anime_6B --gamma 1.05
+
+# Persistir progresso para retomar um lote na próxima sessão/runtime
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --resume
 
 # Usar o canvas automático do K11
 kira process -i "./manga.cbz" -o "./kindle" -p K11 -f EPUB
@@ -91,6 +95,7 @@ kira colab-run [OPÇÕES]
 | `--canvas-left/right` | `FLOAT` | `3.0` / `3.0` | Margens laterais do canvas, em percentual. |
 | `--session-name` | `TEXT` | `kira-gpu-worker` | Nome da sessão no Colab CLI. |
 | `--auto-stop / --no-stop` | `FLAG` | `--auto-stop` | Liberar a VM e parar a GPU imediatamente ao finalizar o lote. |
+| `--resume / --no-resume` | `FLAG` | `--no-resume` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
 
 ### Exemplos de Uso
 ```bash
