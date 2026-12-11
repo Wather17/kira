@@ -94,6 +94,8 @@ class VolumeMerger:
     def __init__(self, manga_title: Optional[str] = None):
         self.manga_title = manga_title
         self.extractor = MangaExtractor()
+        self.last_mapping: Dict[int, List[int]] = {}
+        self.last_plan: List[Dict[str, Any]] = []
 
 
     def load_mapping(self, mapping_source: Union[str, Path, Dict]) -> Dict[int, List[int]]:
@@ -263,7 +265,10 @@ class VolumeMerger:
         elif isinstance(mapping, (str, Path)):
             vol_map = self.load_mapping(mapping)
         else:
-            vol_map = mapping
+            vol_map = {int(k): [int(chapter) for chapter in chapters] for k, chapters in mapping.items()}
+
+        self.last_mapping = {int(k): [int(chapter) for chapter in chapters] for k, chapters in vol_map.items()}
+        self.last_plan = []
 
         output_files = []
 
@@ -292,6 +297,17 @@ class VolumeMerger:
             )
             if cbz_res:
                 output_files.append(cbz_res)
+                chapter_paths = []
+                for chapter_num in ch_list:
+                    chapter_paths.extend(self.find_chapter_files(Path(chapters_dir), chapter_num))
+                self.last_plan.append({
+                    "volume": int(vol_num),
+                    "output": cbz_res.stem,
+                    "chapters": [
+                        path.resolve().relative_to(Path(chapters_dir).resolve()).as_posix()
+                        for path in chapter_paths
+                    ],
+                })
         pbar.close()
 
         print(f"[Kira Merger] Successfully merged {len(output_files)} volumes for '{self.manga_title}'.")
