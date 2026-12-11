@@ -52,6 +52,7 @@ def test_notebook_has_one_canonical_pipeline_configuration():
         "Gamma_Correction",
         "Keep_Upscaled_CBZ",
         "Resume_Progress",
+        "Create_Batch_Zip",
     ):
         assert parameter in source
 
@@ -72,6 +73,7 @@ def test_notebook_configuration_matches_cli_choices():
     assert "Canvas_Bottom_Margin = 2.0" in source
     assert "AZW3" in source and "MOBI" in source
     assert "resume=Resume_Progress" in source
+    assert "zip_batch=Create_Batch_Zip" in source
 
 
 def test_notebook_has_one_fail_fast_bootstrap_with_validation():

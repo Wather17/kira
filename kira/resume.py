@@ -246,6 +246,14 @@ class ResumeManifest:
 
     def set_batch(self, batch: dict) -> None:
         with self.locked():
+            identity = {key: value for key, value in batch.items() if key not in {"id", "archive", "updated"}}
+            batch_id = hashlib.sha256(
+                json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            previous = self.data.get("batch") or {}
+            if previous.get("id") == batch_id and previous.get("archive"):
+                batch["archive"] = previous["archive"]
+            batch["id"] = batch_id
             self.data["batch"] = batch
             self._write()
 
@@ -254,6 +262,12 @@ class ResumeManifest:
 
     def save_item(self, item_id: str, record: dict) -> None:
         self.data["items"][item_id] = record
+        self._write()
+
+    def save_batch_archive(self, record: dict) -> None:
+        if not isinstance(self.data.get("batch"), dict):
+            raise ResumeError("Resume manifest has no active batch to archive")
+        self.data["batch"]["archive"] = record
         self._write()
 
     @staticmethod
