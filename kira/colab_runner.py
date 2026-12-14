@@ -12,6 +12,11 @@ from kira.canvas import DEFAULT_CANVAS
 
 console = Console()
 
+COLAB_SYSTEM_COMMANDS = (
+    ("apt-get", "update", "-qq"),
+    ("apt-get", "install", "-y", "-qq", "p7zip-full", "unrar"),
+)
+
 
 def is_colab_cli_available() -> bool:
     """Check if the google-colab-cli (`colab`) executable is available in PATH."""
@@ -72,7 +77,8 @@ if not os.path.exists('/content/drive/MyDrive'):
         print(f'[Remote Colab Worker] Note: {{e}}')
 
 print('[Remote Colab Worker] Installing system packages & latest Kira...')
-os.system('apt-get update -qq && apt-get install -y -qq p7zip-full unrar > /dev/null 2>&1')
+for system_command in {COLAB_SYSTEM_COMMANDS!r}:
+    subprocess.run(list(system_command), check=True)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-q',
                 'kira-manga[kcc] @ git+https://github.com/Wather17/kira.git'], check=True)
 

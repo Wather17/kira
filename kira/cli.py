@@ -1,4 +1,3 @@
-import os
 import sys
 from typing import Optional
 from pathlib import Path
@@ -420,44 +419,55 @@ def colab_run(
 
 
 @cli.command(name="colab-setup")
-
 def colab_setup():
     """Install required dependencies inside a Google Colab notebook environment."""
+    import re
     import shutil
     import subprocess
+
+    from kira.colab_runner import COLAB_SYSTEM_COMMANDS
 
     console.print("[bold cyan]Installing Kira dependencies for Google Colab...[/bold cyan]")
 
     kcc_source = "git+https://github.com/ciromattia/kcc.git"
-    pip_cmd = f"pip install -q torch torchvision realesrgan natsort tqdm Pillow opencv-python rich click PyYAML rarfile {kcc_source}"
-    apt_cmd = "apt-get update -qq && apt-get install -y -qq p7zip-full unrar"
+    packages = [
+        "torch>=2.0.0", "torchvision>=0.15.0",
+        "basicsr @ git+https://github.com/Disty0/BasicSR.git@23c1fb6f5c559ef5ce7ad657f2fa56e41b121754",
+        "realesrgan>=0.3.0", "natsort>=8.0.0", "tqdm>=4.64.0", "Pillow>=9.0.0",
+        "opencv-python>=4.5.0", "rich>=12.0.0", "click>=8.0.0", "PyYAML>=6.0",
+        "rarfile>=4.0", "requests>=2.28.0", "jedi>=0.16", kcc_source,
+    ]
+    pip_cmd = [sys.executable, "-m", "pip", "install", "-q", *packages]
 
-    if os.system(pip_cmd) != 0:
-        console.print("[bold red]Error:[/bold red] Failed to install Python packages (pip). Check the network/package availability.")
-        raise SystemExit(1)
-
-    if os.system(apt_cmd) != 0:
-        console.print("[bold red]Error:[/bold red] Failed to install system packages (apt-get). Check the network/package availability.")
-        raise SystemExit(1)
+    for command in (pip_cmd, *COLAB_SYSTEM_COMMANDS):
+        try:
+            subprocess.run(list(command), check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            step = "pip install" if command is pip_cmd else f"apt-get {command[1]}"
+            console.print(f"[bold red]Error:[/bold red] {step} failed: {exc}")
+            raise SystemExit(1) from exc
 
     kcc_bin = shutil.which("kcc-c2e") or shutil.which("kcc")
     if not kcc_bin:
         console.print(f"[bold red]Error:[/bold red] KCC binary (kcc-c2e) not found after installation. Re-run `pip install {kcc_source}` and check PATH.")
         raise SystemExit(1)
 
-    version_res = subprocess.run([kcc_bin], capture_output=True, text=True, timeout=60)
-    version_line = (version_res.stdout or version_res.stderr).splitlines()[:1]
+    try:
+        version_res = subprocess.run([kcc_bin, "--help"], capture_output=True, text=True, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)
+        console.print(f"[bold red]Error:[/bold red] KCC help check failed: {detail}")
+        raise SystemExit(1) from exc
+
+    version_text = "\n".join((version_res.stdout, version_res.stderr)).strip()
+    version_line = version_text.splitlines()[:1]
     console.print(f"[bold green]KCC detected: {version_line[0] if version_line else kcc_bin}[/bold green]")
 
-    import re
-    ver_match = re.search(r"v(\d+)(?:\.(\d+))?", (version_res.stdout or version_res.stderr))
-    if ver_match:
-        major = int(ver_match.group(1))
-        if 0 < major < 10:
-            console.print(f"[bold yellow]Warning:[/bold yellow] KCC major version {major} is below the supported threshold (>= 10). Reinstall with `pip install -U {kcc_source}`.")
-            raise SystemExit(1)
+    ver_match = re.search(r"\bv(\d+)(?:\.(\d+))?", version_text)
+    if ver_match and int(ver_match.group(1)) < 10:
+        console.print(f"[bold yellow]Warning:[/bold yellow] KCC major version {ver_match.group(1)} is below the supported threshold (>= 10). Reinstall with `pip install -U {kcc_source}`.")
+        raise SystemExit(1)
     console.print("[bold green]Colab setup complete![/bold green]")
-
 
 
 def _print_summary(stats_list):

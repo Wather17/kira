@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 from inspect import signature
 from unittest.mock import MagicMock, patch
 import pytest
@@ -22,10 +24,14 @@ def test_remote_script_passes_canvas_mode_and_margins(enabled, flag):
         "manga", "output", "model", "K11", "EPUB", 600, 2,
         canvas_enabled=enabled, canvas_top=4.0,
     )
-    with patch("os.path.exists", return_value=True), patch("os.system"), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
-    install, process = [call.args[0] for call in run.call_args_list]
+    update, install_tools, install, process = [call.args[0] for call in run.call_args_list]
+    assert update == ["apt-get", "update", "-qq"]
+    assert install_tools == ["apt-get", "install", "-y", "-qq", "p7zip-full", "unrar"]
+    assert install[:4] == [sys.executable, "-m", "pip", "install"]
+    assert all(call.kwargs == {"check": True} for call in run.call_args_list[:3])
     assert any("kira-manga[kcc]" in arg for arg in install)
     canvas_flags = [arg for arg in process if arg in {"--canvas", "--no-canvas"}]
     assert canvas_flags == ([] if flag is None else [flag])
@@ -110,10 +116,10 @@ def test_remote_script_forwards_auto_merge_controls():
         chapters_per_volume=10,
         allow_estimated_fallback=True,
     )
-    with patch("os.path.exists", return_value=True), patch("os.system"), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
-    _install, process = [call.args[0] for call in run.call_args_list]
+    process = run.call_args.args[0]
     assert process[process.index("--auto-merge-mode") + 1] == "chunks"
     assert process[process.index("--chapters-per-volume") + 1] == "10"
     assert process[process.index("--volume-mapping") + 1] == "/content/drive/MyDrive/mappings/custom.json"
@@ -225,3 +231,23 @@ def test_run_pipeline_on_colab_success():
             auto_stop=True
         )
         assert res is True
+
+
+@pytest.mark.parametrize("failure_index", [0, 1, 2])
+def test_remote_script_aborts_on_bootstrap_failure(monkeypatch, failure_index):
+    script = _build_remote_script_code("manga", "output", "model", "K11", "EPUB", 600, 2)
+    assert "os.system(" not in script
+    calls = []
+
+    def fail_step(cmd, **kwargs):
+        calls.append(cmd)
+        assert kwargs == {"check": True}
+        if len(calls) == failure_index + 1:
+            raise subprocess.CalledProcessError(5, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch("os.path.exists", return_value=True):
+        monkeypatch.setattr(subprocess, "run", fail_step)
+        with pytest.raises(subprocess.CalledProcessError, match="exit status 5"):
+            exec(script, {})
+    assert len(calls) == failure_index + 1
