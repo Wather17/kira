@@ -1,15 +1,17 @@
+import importlib.resources
 import inspect
 import json
+import math
 import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 from tqdm import tqdm
 
 from kira.extractor import MangaExtractor
-from kira.utils import create_cbz_archive, get_image_files, natural_sort_filenames
+from kira.utils import SUPPORTED_ARCHIVE_EXTS, create_cbz_archive, get_image_files, natural_sort_filenames
 
 # Default pre-set mapping for Attack on Titan (Shingeki no Kyojin) - Volumes 1 to 34 (Chapters 1 to 139)
 AOT_VOLUME_MAPPING: Dict[int, List[int]] = {
@@ -89,6 +91,97 @@ def auto_detect_manga_title(chapters_dir: Union[str, Path]) -> str:
     return "Manga"
 
 
+def _normalize_catalog_title(title: str) -> str:
+    """Normalize manga title for case-, punctuation-, and underscore-insensitive lookup."""
+    if not title:
+        return ""
+    cleaned = title.lower().replace("_", " ").replace("-", " ")
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
+    """Load an official volume-to-chapter mapping from the packaged local JSON catalog."""
+    normalized_query = _normalize_catalog_title(manga_title)
+    if not normalized_query:
+        return None
+
+    try:
+        mappings_dir = importlib.resources.files("kira").joinpath("data", "mappings")
+        entries = sorted(
+            (entry for entry in mappings_dir.iterdir() if entry.name.endswith(".json")),
+            key=lambda entry: entry.name,
+        )
+    except Exception:
+        return None
+
+    for entry in entries:
+        try:
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        candidates = [payload.get("title", "")]
+        aliases = payload.get("aliases") or []
+        if isinstance(aliases, list):
+            candidates.extend(aliases)
+        normalized_candidates = {
+            _normalize_catalog_title(str(candidate))
+            for candidate in candidates
+            if candidate
+        }
+        if normalized_query in normalized_candidates:
+            volumes = payload.get("volumes") or {}
+            return {
+                int(vol_key): [int(ch) for ch in ch_list]
+                for vol_key, ch_list in sorted(volumes.items(), key=lambda kv: int(kv[0]))
+            }
+    return None
+
+
+def discover_chapter_items(chapters_dir: Union[str, Path]) -> List[Path]:
+    """Discover local chapter archives or image folders in natural order."""
+    chapters_path = Path(chapters_dir).resolve()
+    if not chapters_path.is_dir():
+        return []
+
+    found: List[Path] = []
+
+    def _collect(directory: Path) -> None:
+        for entry in directory.iterdir():
+            if entry.name.startswith("."):
+                continue
+            if entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS:
+                found.append(entry)
+            elif entry.is_dir():
+                if get_image_files(entry, recursive=False):
+                    found.append(entry)
+                else:
+                    _collect(entry)
+
+    _collect(chapters_path)
+    return natural_sort_filenames(found)
+
+
+def estimate_chapters_per_volume(
+    meta: Optional[Dict[str, Any]],
+    total_local_chapters: int,
+) -> Optional[int]:
+    """Estimate chapters per volume from AniList/Jikan metadata (opt-in fallback only)."""
+    if not isinstance(meta, dict):
+        return None
+    volumes = meta.get("volumes")
+    if not isinstance(volumes, int) or isinstance(volumes, bool) or volumes <= 0:
+        return None
+    chapters = meta.get("chapters")
+    if isinstance(chapters, int) and not isinstance(chapters, bool) and chapters > 0:
+        return max(1, round(chapters / volumes))
+    if total_local_chapters > 0:
+        return max(1, math.ceil(total_local_chapters / volumes))
+    return None
+
+
 class VolumeMerger:
     """Combines individual chapter files/folders into official Volume CBZ archives."""
 
@@ -149,23 +242,28 @@ class VolumeMerger:
 
 
 
-    def merge_volume(
+    def merge_chapter_group(
         self,
         volume_num: int,
-        chapter_nums: List[int],
-        chapters_dir: Union[str, Path],
+        chapter_paths: List[Path],
         output_dir: Union[str, Path],
         verbose: bool = True,
         meta: Optional[Dict[str, Any]] = None,
         vol_covers: Optional[Dict[int, str]] = None,
     ) -> Optional[Path]:
         """
-        Merge a set of chapter files/folders into a single volume CBZ archive.
+        Merge an ordered list of chapter files/folders into a single Volume CBZ archive.
 
-        `meta` and `vol_covers` are resolved once by `merge_all_volumes` and shared
-        across volumes; when omitted, they are resolved internally (single-volume path).
+        Supports arbitrary chapter filenames (used by both official mapping and chunk modes).
         """
-        chapters_path = Path(chapters_dir).resolve()
+        if not chapter_paths:
+            if verbose:
+                print(f"[Kira Merger] Skipping Volume {volume_num:02d}: No matching chapter files found.")
+            return None
+
+        if not self.manga_title:
+            self.manga_title = auto_detect_manga_title(chapter_paths[0].parent)
+
         out_path = Path(output_dir).resolve()
         out_path.mkdir(parents=True, exist_ok=True)
 
@@ -176,25 +274,20 @@ class VolumeMerger:
             global_page_idx = 1
             found_chapters = 0
 
-            for ch_num in chapter_nums:
-                ch_files = self.find_chapter_files(chapters_path, ch_num)
-                if not ch_files:
-                    continue
+            for ch_file in chapter_paths:
+                found_chapters += 1
+                _, ch_images = self.extractor.extract(ch_file)
 
-                for ch_file in ch_files:
-                    found_chapters += 1
-                    _, ch_images = self.extractor.extract(ch_file)
+                # Copy images to volume temp dir with ordered sequential names
+                for img_path in ch_images:
+                    ext = img_path.suffix.lower()
+                    target_name = f"page_{global_page_idx:04d}{ext}"
+                    shutil.copy2(img_path, vol_temp / target_name)
+                    global_page_idx += 1
 
-                    # Copy images to volume temp dir with ordered sequential names
-                    for img_path in ch_images:
-                        ext = img_path.suffix.lower()
-                        target_name = f"page_{global_page_idx:04d}{ext}"
-                        shutil.copy2(img_path, vol_temp / target_name)
-                        global_page_idx += 1
-
-            if found_chapters == 0:
+            if global_page_idx == 1:
                 if verbose:
-                    print(f"[Kira Merger] Skipping Volume {volume_num:02d}: No matching chapter files found.")
+                    print(f"[Kira Merger] Skipping Volume {volume_num:02d}: No images found in chapters.")
                 return None
 
             # Apply commercial Kindle metadata and cover optimization before archiving
@@ -234,15 +327,58 @@ class VolumeMerger:
         finally:
             shutil.rmtree(vol_temp, ignore_errors=True)
 
+    def merge_volume(
+        self,
+        volume_num: int,
+        chapter_nums: List[int],
+        chapters_dir: Union[str, Path],
+        output_dir: Union[str, Path],
+        verbose: bool = True,
+        meta: Optional[Dict[str, Any]] = None,
+        vol_covers: Optional[Dict[int, str]] = None,
+    ) -> Optional[Path]:
+        """
+        Merge a set of chapter files/folders into a single volume CBZ archive.
+
+        `meta` and `vol_covers` are resolved once by `merge_all_volumes` and shared
+        across volumes; when omitted, they are resolved internally (single-volume path).
+        """
+        chapters_path = Path(chapters_dir).resolve()
+        chapter_paths: List[Path] = []
+        for ch_num in chapter_nums:
+            chapter_paths.extend(self.find_chapter_files(chapters_path, ch_num))
+
+        return self.merge_chapter_group(
+            volume_num=volume_num,
+            chapter_paths=chapter_paths,
+            output_dir=output_dir,
+            verbose=verbose,
+            meta=meta,
+            vol_covers=vol_covers,
+        )
+
     def merge_all_volumes(
         self,
         chapters_dir: Union[str, Path],
         output_dir: Union[str, Path],
-        mapping: Optional[Union[Dict[int, List[int]], str, Path]] = None
+        mapping: Optional[Union[Dict[int, List[int]], str, Path]] = None,
+        mode: str = "official",
+        chapters_per_volume: int = 0,
+        allow_estimated_fallback: bool = False,
     ) -> List[Path]:
         """
-        Merge all volumes according to mapping. Fetches online volume breakdown automatically if none provided.
+        Merge volumes according to official division (custom -> builtin -> online)
+        or fixed chapter chunks, with optional metadata-estimated fallback.
         """
+        if mode not in {"official", "chunks"}:
+            raise ValueError(f"Invalid merge mode: {mode!r}. Expected 'official' or 'chunks'.")
+        if chapters_per_volume < 0:
+            raise ValueError(f"chapters_per_volume must be >= 0, got {chapters_per_volume}")
+        if mode == "chunks" and chapters_per_volume <= 0:
+            raise ValueError("chapters_per_volume must be > 0 when mode='chunks'")
+
+        chapters_root = Path(chapters_dir).resolve()
+
         if not self.manga_title:
             self.manga_title = auto_detect_manga_title(chapters_dir)
             print(f"[Kira Merger] Auto-detected Manga Title: '{self.manga_title}'")
@@ -265,30 +401,76 @@ class VolumeMerger:
         except Exception as e:
             print(f"[Kira Merger] Warning: metadata lookup failed for '{self.manga_title}': {e}")
 
-        if mapping is None:
-            if "attack" in self.manga_title.lower() or "shingeki" in self.manga_title.lower():
-                vol_map = AOT_VOLUME_MAPPING
-            else:
-                print(f"[Kira Merger] Querying online volume division for '{self.manga_title}'...")
-                fetched_map = _call_with_optional_meta(
-                    OnlineMangaProvider.fetch_volume_chapter_mapping, self.manga_title, meta
-                )
-                if not fetched_map:
-                    print(
-                        f"[Kira Merger] No reliable volume mapping found for '{self.manga_title}'. "
-                        "Skipping automatic merge; provide a custom mapping to continue."
-                    )
-                    vol_map = {}
-                else:
-                    vol_map = fetched_map
+        vol_map: Dict[int, List[int]] = {}
+        chunk_groups: List[Tuple[int, List[Path]]] = []
 
-        elif isinstance(mapping, (str, Path)):
-            vol_map = self.load_mapping(mapping)
+        if mode == "chunks":
+            chapter_items = discover_chapter_items(chapters_root)
+            if not chapter_items:
+                print(f"[Kira Merger] No chapter files found in '{chapters_root}'.")
+                self.last_mapping = {}
+                self.last_plan = []
+                return []
+            chunk_groups = [
+                (idx + 1, chapter_items[i:i + chapters_per_volume])
+                for idx, i in enumerate(range(0, len(chapter_items), chapters_per_volume))
+            ]
         else:
-            vol_map = {int(k): [int(chapter) for chapter in chapters] for k, chapters in mapping.items()}
+            if mapping is not None:
+                if isinstance(mapping, (str, Path)):
+                    vol_map = self.load_mapping(mapping)
+                else:
+                    vol_map = {int(k): [int(chapter) for chapter in chapters] for k, chapters in mapping.items()}
+            else:
+                builtin_map = load_builtin_mapping(self.manga_title)
+                if builtin_map:
+                    print(f"[Kira Merger] Loaded built-in volume division for '{self.manga_title}' ({len(builtin_map)} volumes).")
+                    vol_map = builtin_map
+                else:
+                    print(f"[Kira Merger] Querying online volume division for '{self.manga_title}'...")
+                    fetched_map = _call_with_optional_meta(
+                        OnlineMangaProvider.fetch_volume_chapter_mapping, self.manga_title, meta
+                    )
+                    if fetched_map:
+                        vol_map = fetched_map
+                    elif chapters_per_volume > 0:
+                        chapter_items = discover_chapter_items(chapters_root)
+                        print(
+                            f"[Kira Merger] Warning: No official volume mapping found for '{self.manga_title}'. "
+                            f"Falling back to fixed chunks of {chapters_per_volume} chapters per volume (non-official)."
+                        )
+                        chunk_groups = [
+                            (idx + 1, chapter_items[i:i + chapters_per_volume])
+                            for idx, i in enumerate(range(0, len(chapter_items), chapters_per_volume))
+                        ]
+                    elif allow_estimated_fallback:
+                        chapter_items = discover_chapter_items(chapters_root)
+                        est = estimate_chapters_per_volume(meta, len(chapter_items))
+                        if est:
+                            print(
+                                f"[Kira Merger] Warning: No official volume mapping found for '{self.manga_title}'. "
+                                f"Using estimated grouping of ~{est} chapters per volume from metadata (not official tankobon)."
+                            )
+                            chunk_groups = [
+                                (idx + 1, chapter_items[i:i + est])
+                                for idx, i in enumerate(range(0, len(chapter_items), est))
+                            ]
+                        else:
+                            print(
+                                f"[Kira Merger] No reliable volume mapping or valid metadata volume count found for '{self.manga_title}'. "
+                                "Skipping automatic merge."
+                            )
+                    else:
+                        print(
+                            f"[Kira Merger] No reliable volume mapping found for '{self.manga_title}'. "
+                            "Skipping automatic merge; provide a custom mapping to continue."
+                        )
 
         self.last_mapping = {int(k): [int(chapter) for chapter in chapters] for k, chapters in vol_map.items()}
         self.last_plan = []
+
+        if not vol_map and not chunk_groups:
+            return []
 
         output_files = []
 
@@ -300,29 +482,53 @@ class VolumeMerger:
         except Exception as e:
             print(f"[Kira Merger] Warning: volume covers lookup failed for '{self.manga_title}': {e}")
 
-        pbar = tqdm(vol_map.items(), desc="Merging Official Volumes", unit="vol")
-        for vol_num, ch_list in pbar:
-            pbar.set_postfix_str(f"Vol {vol_num:02d}")
-            cbz_res = self.merge_volume(
-                vol_num, ch_list, chapters_dir, output_dir,
-                verbose=False,
-                meta=meta,
-                vol_covers=vol_covers
-            )
-            if cbz_res:
-                output_files.append(cbz_res)
-                chapter_paths = []
-                for chapter_num in ch_list:
-                    chapter_paths.extend(self.find_chapter_files(Path(chapters_dir), chapter_num))
-                self.last_plan.append({
-                    "volume": int(vol_num),
-                    "output": cbz_res.stem,
-                    "chapters": [
-                        path.resolve().relative_to(Path(chapters_dir).resolve()).as_posix()
-                        for path in chapter_paths
-                    ],
-                })
-        pbar.close()
+        if chunk_groups:
+            pbar = tqdm(chunk_groups, desc="Merging Volume Chunks", unit="vol")
+            for vol_num, ch_paths in pbar:
+                pbar.set_postfix_str(f"Vol {vol_num:02d}")
+                cbz_res = self.merge_chapter_group(
+                    vol_num,
+                    ch_paths,
+                    output_dir,
+                    verbose=False,
+                    meta=meta,
+                    vol_covers=vol_covers,
+                )
+                if cbz_res:
+                    output_files.append(cbz_res)
+                    self.last_plan.append({
+                        "volume": int(vol_num),
+                        "output": cbz_res.stem,
+                        "chapters": [
+                            path.resolve().relative_to(chapters_root).as_posix()
+                            for path in ch_paths
+                        ],
+                    })
+            pbar.close()
+        else:
+            pbar = tqdm(vol_map.items(), desc="Merging Official Volumes", unit="vol")
+            for vol_num, ch_list in pbar:
+                pbar.set_postfix_str(f"Vol {vol_num:02d}")
+                cbz_res = self.merge_volume(
+                    vol_num, ch_list, chapters_dir, output_dir,
+                    verbose=False,
+                    meta=meta,
+                    vol_covers=vol_covers
+                )
+                if cbz_res:
+                    output_files.append(cbz_res)
+                    chapter_paths = []
+                    for chapter_num in ch_list:
+                        chapter_paths.extend(self.find_chapter_files(chapters_root, chapter_num))
+                    self.last_plan.append({
+                        "volume": int(vol_num),
+                        "output": cbz_res.stem,
+                        "chapters": [
+                            path.resolve().relative_to(chapters_root).as_posix()
+                            for path in chapter_paths
+                        ],
+                    })
+            pbar.close()
 
         print(f"[Kira Merger] Successfully merged {len(output_files)} volumes for '{self.manga_title}'.")
         return output_files

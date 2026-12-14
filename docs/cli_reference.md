@@ -132,14 +132,20 @@ kira merge-volumes [OPÇÕES]
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta para salvar os volumes oficiais gerados. |
 | `-t, --title` | `TEXT` | `None` | *(Opcional)* Título da obra. Se omitido, o Kira detecta automaticamente! |
 | `-m, --mapping` | `TEXT` | `None` | *(Opcional)* Caminho para arquivo YAML/JSON com divisão customizada. |
+| `--mode` | `official \| chunks` | `official` | Modo de agrupamento: divisão oficial (custom -> catálogo local -> online) ou blocos fixos (`chunks`). |
+| `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
+| `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado por `chapters / volumes` dos metadados quando a divisão oficial falhar. |
 
 ### Exemplos de Uso
 ```bash
-# Detecção 100% automática do título e divisão oficial
+# Detecção 100% automática do título e divisão oficial (catálogo local ou provedores online)
 kira merge-volumes -i "./meus_capitulos_soltos" -o "./volumes_comerciais"
 
-# Forçando um título específico
-kira merge-volumes -i "./capitulos" -o "./volumes" -t "Death Note"
+# Agrupar capítulos em blocos fixos de 10 capítulos por volume
+kira merge-volumes -i "./capitulos" -o "./volumes" --mode chunks --chapters-per-volume 10
+
+# Forçando um título específico com fallback estimado opt-in
+kira merge-volumes -i "./capitulos" -o "./volumes" -t "Death Note" --allow-estimated-fallback
 ```
 
 ---

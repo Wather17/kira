@@ -37,3 +37,6 @@ kira = "kira.cli:cli"
 
 [tool.setuptools]
 packages = ["kira"]
+
+[tool.setuptools.package-data]
+kira = ["data/mappings/*.json"]

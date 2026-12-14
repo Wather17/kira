@@ -174,3 +174,177 @@ def test_find_chapter_files_legit_names_still_match():
         merger = VolumeMerger(manga_title="TestManga")
         assert {f.name for f in merger.find_chapter_files(chapters_dir, 1)} == {"Chapter_01.cbz", "chapter_1"}
         assert {f.name for f in merger.find_chapter_files(chapters_dir, 13)} == {"Ch 13.5.zip"}
+
+
+def test_builtin_catalog_files_integrity():
+    import importlib.resources
+    import json
+
+    mappings_dir = importlib.resources.files("kira").joinpath("data", "mappings")
+    files = {p.name: p for p in mappings_dir.iterdir() if p.name.endswith(".json")}
+    expected = {
+        "attack_on_titan.json",
+        "monster.json",
+        "20th_century_boys.json",
+        "berserk.json",
+        "vagabond.json",
+        "vinland_saga.json",
+    }
+    assert expected.issubset(files.keys())
+
+    for name, entry in sorted(files.items()):
+        data = json.loads(entry.read_text(encoding="utf-8"))
+        assert isinstance(data.get("title"), str) and data["title"].strip(), name
+        assert isinstance(data.get("source"), str) and data["source"].strip(), name
+        assert isinstance(data.get("aliases"), list) and data["aliases"], name
+        volumes = data.get("volumes")
+        assert isinstance(volumes, dict) and volumes, name
+
+        vol_keys = [int(k) for k in volumes.keys()]
+        assert vol_keys == sorted(vol_keys), name
+        assert all(v > 0 for v in vol_keys), name
+        assert len(vol_keys) == len(set(vol_keys)), name
+
+        seen_chapters = set()
+        for vol_k, chs in volumes.items():
+            assert isinstance(chs, list) and chs, f"{name} vol {vol_k}"
+            for ch in chs:
+                assert isinstance(ch, int) and not isinstance(ch, bool) and ch > 0, f"{name} vol {vol_k}"
+                assert ch not in seen_chapters, f"duplicate chapter {ch} in {name}"
+                seen_chapters.add(ch)
+
+
+def test_load_builtin_mapping_normalization_and_aot_compat():
+    from kira.merger import AOT_VOLUME_MAPPING, load_builtin_mapping
+
+    assert load_builtin_mapping("Attack on Titan") == AOT_VOLUME_MAPPING
+    assert load_builtin_mapping("Shingeki_no_Kyojin") == AOT_VOLUME_MAPPING
+    monster_map = load_builtin_mapping("Monster")
+    assert monster_map is not None
+    assert len(monster_map) == 18
+    assert sum(len(v) for v in monster_map.values()) == 162
+    assert load_builtin_mapping("monster") == monster_map
+    assert load_builtin_mapping("20th-Century-Boys") is not None
+    assert load_builtin_mapping("berserk") is not None
+    assert load_builtin_mapping("Vagabond") is not None
+    assert load_builtin_mapping("Vinland_Saga") is not None
+    assert load_builtin_mapping("Completely Unknown Manga Title 999") is None
+
+
+def test_merge_all_volumes_uses_builtin_catalog_without_online_mapping_call(monkeypatch, tmp_path):
+    from kira.providers import OnlineMangaProvider
+
+    def fail_online_mapping(cls, *args, **kwargs):
+        raise AssertionError("Online mapping should not be called when builtin catalog matches")
+
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_chapter_mapping", classmethod(fail_online_mapping))
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: {"author": "Naoki Urasawa"}))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    chapters_dir = tmp_path / "Monster"
+    chapters_dir.mkdir()
+    for ch in [1, 2]:
+        ch_folder = chapters_dir / f"Ch_{ch:03d}"
+        ch_folder.mkdir()
+        Image.new("RGB", (10, 10), color="white").save(ch_folder / "01.png")
+
+    out_dir = tmp_path / "out"
+    merger = VolumeMerger(manga_title="Monster")
+    files = merger.merge_all_volumes(chapters_dir, out_dir)
+    assert len(files) == 1
+    assert files[0].name == "Monster_Vol_01.cbz"
+
+
+def test_merge_all_volumes_chunks_mode_and_validation(monkeypatch, tmp_path):
+    import pytest
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    chapters_dir = tmp_path / "CustomSeries"
+    chapters_dir.mkdir()
+    for name in ["ep_1", "ep_2", "ep_10"]:
+        folder = chapters_dir / name
+        folder.mkdir()
+        Image.new("RGB", (10, 10), color="white").save(folder / "01.png")
+        create_cbz_archive(folder, chapters_dir / f"{name}.cbz")
+        import shutil
+        shutil.rmtree(folder)
+
+    merger = VolumeMerger(manga_title="CustomSeries")
+    with pytest.raises(ValueError, match="chapters_per_volume"):
+        merger.merge_all_volumes(chapters_dir, tmp_path / "out_err", mode="chunks", chapters_per_volume=0)
+
+    files = merger.merge_all_volumes(chapters_dir, tmp_path / "out_ok", mode="chunks", chapters_per_volume=2)
+    assert [f.name for f in files] == ["CustomSeries_Vol_01.cbz", "CustomSeries_Vol_02.cbz"]
+    assert [p["chapters"] for p in merger.last_plan] == [
+        ["ep_1.cbz", "ep_2.cbz"],
+        ["ep_10.cbz"],
+    ]
+
+
+def test_merge_all_volumes_estimated_fallback(monkeypatch, tmp_path, capsys):
+    from kira.merger import estimate_chapters_per_volume
+    from kira.providers import OnlineMangaProvider
+
+    assert estimate_chapters_per_volume({"volumes": 18, "chapters": 162}, 10) == 9
+    assert estimate_chapters_per_volume({"volumes": 4}, 10) == 3
+    assert estimate_chapters_per_volume({"volumes": 0}, 10) is None
+
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_chapter_mapping", classmethod(lambda cls, t, meta=None: None))
+    monkeypatch.setattr(
+        OnlineMangaProvider,
+        "search_manga_metadata",
+        classmethod(lambda cls, t: {"volumes": 18, "chapters": 162, "author": "Author"}),
+    )
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    chapters_dir = tmp_path / "UnknownSeries"
+    chapters_dir.mkdir()
+    for idx in range(1, 11):
+        folder = chapters_dir / f"Ch_{idx:03d}"
+        folder.mkdir()
+        Image.new("RGB", (10, 10), color="white").save(folder / "01.png")
+
+    out_dir = tmp_path / "out"
+    merger = VolumeMerger(manga_title="UnknownSeries")
+    files = merger.merge_all_volumes(chapters_dir, out_dir, allow_estimated_fallback=True)
+    captured = capsys.readouterr().out
+    assert "estimated grouping" in captured.lower()
+    assert [f.name for f in files] == ["UnknownSeries_Vol_01.cbz", "UnknownSeries_Vol_02.cbz"]
+
+
+def test_cli_merge_volumes_modes_and_validation(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+    from kira.cli import cli
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    chapters_dir = tmp_path / "MyManga"
+    chapters_dir.mkdir()
+    for idx in range(1, 4):
+        folder = chapters_dir / f"ch_{idx}"
+        folder.mkdir()
+        Image.new("RGB", (10, 10), color="white").save(folder / "01.png")
+
+    runner = CliRunner()
+
+    bad = runner.invoke(cli, ["merge-volumes", "-i", str(chapters_dir), "-o", str(tmp_path / "o1"), "--mode", "chunks", "--chapters-per-volume", "0"])
+    assert bad.exit_code != 0
+    assert "chapters-per-volume" in bad.output
+
+    bad_neg = runner.invoke(cli, ["merge-volumes", "-i", str(chapters_dir), "-o", str(tmp_path / "o2"), "--chapters-per-volume", "-1"])
+    assert bad_neg.exit_code != 0
+
+    mapping_file = tmp_path / "m.json"
+    mapping_file.write_text('{"1": [1, 2]}', encoding="utf-8")
+    bad_combo = runner.invoke(cli, ["merge-volumes", "-i", str(chapters_dir), "-o", str(tmp_path / "o3"), "--mode", "chunks", "--chapters-per-volume", "2", "-m", str(mapping_file)])
+    assert bad_combo.exit_code != 0
+
+    ok = runner.invoke(cli, ["merge-volumes", "-i", str(chapters_dir), "-o", str(tmp_path / "o4"), "--mode", "chunks", "--chapters-per-volume", "2"])
+    assert ok.exit_code == 0, ok.output
+    assert (tmp_path / "o4" / "MyManga_Vol_01.cbz").is_file()
+    assert (tmp_path / "o4" / "MyManga_Vol_02.cbz").is_file()
