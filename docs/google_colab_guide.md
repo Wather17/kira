@@ -22,7 +22,7 @@ kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 
 ### O que acontece nos bastidores:
 1. O Kira provisiona uma sessão remota no Google Colab com a GPU selecionada.
-2. Monta o seu Google Drive em `/content/drive/MyDrive`.
+2. Monta o seu Google Drive em `/content/drive/MyDrive`. Se a montagem falhar ou não permanecer ativa, o runner interrompe antes de instalar ou iniciar o pipeline, sem redirecionar a saída para o disco local da VM.
 3. Dispara o processamento dos mangás encontrados em `Manga_Inputs`.
 4. Transmite o log de upscale e conversão em tempo real no seu terminal local.
 5. Salva os e-books prontos na sua pasta `Kindle_Outputs` do Google Drive.

@@ -24,7 +24,7 @@ def test_remote_script_passes_canvas_mode_and_margins(enabled, flag):
         "manga", "output", "model", "K11", "EPUB", 600, 2,
         canvas_enabled=enabled, canvas_top=4.0,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     update, install_tools, install, process = [call.args[0] for call in run.call_args_list]
@@ -116,7 +116,7 @@ def test_remote_script_forwards_auto_merge_controls():
         chapters_per_volume=10,
         allow_estimated_fallback=True,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     process = run.call_args.args[0]
@@ -141,7 +141,7 @@ def test_remote_script_forwards_parallel_and_vram_controls():
         vram_high_watermark=85.0,
         vram_low_watermark=55.0,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     process = run.call_args.args[0]
@@ -175,7 +175,7 @@ def test_remote_script_resolves_mydrive_variants():
     assert "colab_drive_root = Path('/content/drive/MyDrive')" in script
     assert "startswith('MyDrive/')" in script
     assert "startswith('drive/MyDrive/')" in script
-    assert "startswith('/content/drive/MyDrive')" in script
+    assert "s.startswith(drive_prefix)" in script
 
 
 def test_run_pipeline_on_colab_uses_home_bin_fallback():
@@ -197,7 +197,7 @@ def test_run_pipeline_on_colab_uses_home_bin_fallback():
         return fake_run(cmd, **kwargs)
 
     with patch("shutil.which", return_value=None), \
-         patch("os.path.exists", return_value=True), \
+         patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), \
          patch.object(sp, "run", side_effect=record_run), \
          patch("pathlib.Path.home", return_value=Path("/usr/otheruser")), \
          patch("subprocess.Popen", return_value=mock_popen):
@@ -232,7 +232,7 @@ def test_run_pipeline_on_colab_defaults_to_l4_gpu():
         return mock_subprocess_run
 
     with patch("shutil.which", return_value="/usr/bin/colab"), \
-         patch("os.path.exists", return_value=True), \
+         patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), \
          patch("subprocess.run", side_effect=record_run), \
          patch("subprocess.Popen", return_value=mock_popen):
         res = run_pipeline_on_colab(
@@ -255,7 +255,7 @@ def test_run_pipeline_on_colab_success():
     mock_popen.returncode = 0
 
     with patch("shutil.which", return_value="/usr/bin/colab"), \
-         patch("os.path.exists", return_value=True), \
+         patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), \
          patch("subprocess.run", return_value=mock_subprocess_run), \
          patch("subprocess.Popen", return_value=mock_popen):
 
@@ -282,7 +282,7 @@ def test_remote_script_aborts_on_bootstrap_failure(monkeypatch, failure_index):
             raise subprocess.CalledProcessError(5, cmd)
         return subprocess.CompletedProcess(cmd, 0)
 
-    with patch("os.path.exists", return_value=True):
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True):
         monkeypatch.setattr(subprocess, "run", fail_step)
         with pytest.raises(subprocess.CalledProcessError, match="exit status 5"):
             exec(script, {})
@@ -294,7 +294,7 @@ def test_remote_script_forwards_smart_upscale_threshold():
         "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
         smart_upscale_min_dim=0,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     command = run.call_args.args[0]
@@ -309,7 +309,7 @@ def test_remote_script_passes_auto_levels(enabled):
         "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
         auto_levels=enabled,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     assert ("--auto-levels" in run.call_args.args[0]) is enabled
@@ -320,7 +320,7 @@ def test_colab_script_passes_dry_run_and_strict_chapters():
         "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
         dry_run=True, strict_chapters=True,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     command = run.call_args.args[0]
@@ -332,7 +332,7 @@ def test_colab_script_passes_epub_size_limit_and_mode():
         "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
         size_guard_mode="warn", max_epub_mb=196.5,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     command = run.call_args.args[0]
@@ -348,7 +348,7 @@ def test_colab_script_forwards_write_report(enabled, flag):
         "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
         write_report=enabled,
     )
-    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+    with patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), patch("subprocess.run") as run:
         run.return_value.returncode = 0
         exec(script, {})
     assert flag in run.call_args.args[0]
@@ -358,7 +358,7 @@ def test_colab_script_forwards_write_report(enabled, flag):
 def test_remote_stop_failure_is_reported_even_when_processing_succeeded(processing_status, capsys):
     import subprocess
 
-    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), \
+    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), \
          patch("subprocess.run") as run, patch("subprocess.Popen") as popen:
         run.side_effect = [
             subprocess.CompletedProcess([], 0, "", ""),
@@ -378,7 +378,7 @@ def test_remote_stop_failure_is_reported_even_when_processing_succeeded(processi
 def test_remote_without_auto_stop_uses_processing_result():
     import subprocess
 
-    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), \
+    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), patch("os.path.ismount", return_value=True), \
          patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
          patch("subprocess.Popen") as popen:
         popen.return_value.stdout.readline.return_value = ""
@@ -386,3 +386,20 @@ def test_remote_without_auto_stop_uses_processing_result():
         assert run_pipeline_on_colab("Manga", "Out", auto_stop=False) is True
 
     assert [call.args[0][1] for call in run.call_args_list] == ["new"]
+
+
+def test_remote_script_fails_closed_when_drive_mount_fails():
+    script = _build_remote_script_code("input.cbz", "MyDrive/output", "model", "K11", "CBZ", 400, 1)
+    with patch("os.path.exists", return_value=False), patch("os.path.ismount", return_value=False), patch("subprocess.run") as run:
+        with pytest.raises(RuntimeError, match="mount failed"):
+            exec(script, {})
+    assert run.call_args_list == []
+
+
+def test_remote_script_stops_when_drive_mount_raises():
+    script = _build_remote_script_code("input.cbz", "output", "model", "K11", "CBZ", 400, 1)
+    drive = type("Drive", (), {"mount": staticmethod(MagicMock(side_effect=RuntimeError("mount failed")))})
+    with patch("os.path.exists", return_value=False), patch.dict("sys.modules", {"google": type("Google", (), {})(), "google.colab": type("Colab", (), {"drive": drive})()}), patch("subprocess.run") as run:
+        with pytest.raises(RuntimeError, match="mount failed"):
+            exec(script, {})
+    assert run.call_args_list == []
