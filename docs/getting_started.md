@@ -55,7 +55,7 @@ Sem o KCC, o Kira usa o fallback CBZ e informa isso no processamento.
 Para executar a suíte local sem instalar ferramentas opcionais:
 ```bash
 python -m pip install --no-deps -e .
-python -m pip install pytest numpy Pillow opencv-python-headless natsort requests PyYAML click rich tqdm rarfile
+python -m pip install pytest numpy Pillow opencv-python-headless natsort requests PyYAML click rich tqdm rarfile "pypdfium2>=4.0"
 python -m pytest tests/ -q
 ```
 
