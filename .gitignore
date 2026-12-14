@@ -57,3 +57,5 @@ issues/
 .agents/skills/refine-issues/SKILL.md
 .agents/skills/autonomous-batch/SKILL.md
 # Synced GitHub issues
+/.agent-init-backups/
+/.agents/skills/project-docs/SKILL.md

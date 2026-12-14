@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync-issues.sh"
 
 
 def _record(number, title, labels="", body="", comments=""):
-    return "\t".join(
+    return "|".join(
         base64.b64encode(str(field).encode()).decode()
         for field in (number, title, labels, body, comments)
     )
