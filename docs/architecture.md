@@ -84,7 +84,7 @@ Os workers podem ler e gravar páginas em paralelo. A inferência é serializada
 - **`ComicInfo.xml`**: O padrão universal de metadados para quadrinhos é gerado com tags essenciais:
   - `<Manga>YesAndRightToLeft</Manga>`: Faz o Kindle abrir da direita para a esquerda.
   - `<Title>`, `<Series>`, `<Number>`, `<Writer>`, `<Summary>`.
-- **Preservação de Metadados no KCC**: A integração com o Kindle Comic Converter utiliza `--keepcomicinfo` e `--metadatatitle 2`, garantindo que o título de exibição no Kindle seja idêntico ao e-book oficial da Amazon.
+- **Preservação de metadados**. O pipeline copia o `ComicInfo.xml` da raiz do volume de entrada para a pasta do upscale. O CBZ intermediário inclui esse arquivo, e a conversão chama o KCC com `--keepcomicinfo` e `--metadatatitle 2`.
 - **Correção de Flag Crítica**: No KCC, argumentos curtos como `-hq` são interpretados pelo `argparse` do Python como `-h` (help) + `-q`. O Kira padroniza o uso estrito de `--hq` para garantir a conversão em alta qualidade sem abortar o processo.
 
 ### 2.4. Orquestração Remota sem Head ([`kira/colab_runner.py`](file:///home/henrique/projetos/kira/kira/colab_runner.py))
