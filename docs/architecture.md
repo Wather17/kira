@@ -65,7 +65,7 @@ flowchart TD
 ## 2. Decisões de Engenharia
 
 ### 2.1. Inteligência de Metadados & Resiliência de Rede ([`kira/providers.py`](file:///home/henrique/projetos/kira/kira/providers.py))
-- **Mapeamento de Volumes**: Ao invés de depender de tabelas estáticas, o Kira consulta a API do MangaDex (`/manga/{id}/aggregate`) para descobrir dinamicamente quais capítulos compõem cada volume comercial.
+- **Mapeamento de Volumes**: O Kira consulta primeiro a Wikipédia em inglês via MediaWiki API (`{{Graphic novel list}}` da tabela principal, sem sobrescrever por tabelas secundárias) e, em fallback, a API do MangaDex (`/manga/{id}/aggregate`) com ranking de candidatos por IDs AniList/MAL e título exato, iterando candidatos quando o `/aggregate` vier vazio.
 - **Capas Oficiais em Alta Definição**: O MangaDex disponibiliza as capas oficiais de cada volume com IDs únicos. O Kira baixa e posiciona como `0000_cover.jpg` no topo da ordem alfabética.
 - **Resiliência com Fallback em Cascata**:
   1. `AniList GraphQL API` (Metadados primários).
@@ -104,7 +104,7 @@ flowchart TD
 | **Extractor** | [`kira/extractor.py`](file:///home/henrique/projetos/kira/kira/extractor.py) | Extração de `.cbz`, `.zip`, `.rar`, `.cbr` |
 | **Upscaler** | [`kira/upscaler.py`](file:///home/henrique/projetos/kira/kira/upscaler.py) | IA Real-ESRGAN com PyTorch, Tiles e FP16 |
 | **Merger** | [`kira/merger.py`](file:///home/henrique/projetos/kira/kira/merger.py) | Agrupamento de capítulos avulsos em volumes oficiais |
-| **Providers** | [`kira/providers.py`](file:///home/henrique/projetos/kira/kira/providers.py) | Integração com AniList, MangaDex e Jikan com retries |
+| **Providers** | [`kira/providers.py`](file:///home/henrique/projetos/kira/kira/providers.py) | Integração com Wikipédia, AniList, MangaDex e Jikan com retries |
 | **Metadata** | [`kira/metadata.py`](file:///home/henrique/projetos/kira/kira/metadata.py) | Geração de `ComicInfo.xml` e padronização de capa |
 | **Converter** | [`kira/converter.py`](file:///home/henrique/projetos/kira/kira/converter.py) | Otimização para e-Ink via Kindle Comic Converter |
 | **Colab Runner**| [`kira/colab_runner.py`](file:///home/henrique/projetos/kira/kira/colab_runner.py) | Provisionamento e execução remota de GPU no Colab |
