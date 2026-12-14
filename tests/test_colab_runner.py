@@ -96,6 +96,30 @@ def test_remote_script_passes_zip_batch_flag_only_when_enabled():
     assert "command.append('--zip-batch')" in script
 
 
+def test_remote_script_forwards_auto_merge_controls():
+    script = _build_remote_script_code(
+        input_path="MyDrive/Manga_Inputs",
+        output_dir="MyDrive/Kindle_Outputs",
+        model="RealESRGAN_x4plus_anime_6B",
+        profile="K11",
+        output_format="EPUB",
+        tile=600,
+        workers=2,
+        auto_merge_mode="chunks",
+        volume_mapping="MyDrive/mappings/custom.json",
+        chapters_per_volume=10,
+        allow_estimated_fallback=True,
+    )
+    with patch("os.path.exists", return_value=True), patch("os.system"), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    _install, process = [call.args[0] for call in run.call_args_list]
+    assert process[process.index("--auto-merge-mode") + 1] == "chunks"
+    assert process[process.index("--chapters-per-volume") + 1] == "10"
+    assert process[process.index("--volume-mapping") + 1] == "/content/drive/MyDrive/mappings/custom.json"
+    assert "--allow-estimated-fallback" in process
+
+
 def test_remote_script_resolves_mydrive_variants():
     script = _build_remote_script_code(
         input_path="MyDrive/Manga",

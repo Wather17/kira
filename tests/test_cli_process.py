@@ -120,3 +120,64 @@ def test_process_directory_passes_zip_batch_to_pipeline(tmp_path: Path):
 
     assert result.exit_code == 0, result.output
     assert fake_pipeline.process_directory.call_args.kwargs == {"resume": False, "zip_batch": True}
+
+
+def test_process_passes_auto_merge_options_and_validates(tmp_path: Path):
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    mapping_file = tmp_path / "map.json"
+    mapping_file.write_text('{"1": [1, 2]}', encoding="utf-8")
+
+    runner = CliRunner()
+    bad = runner.invoke(cli, [
+        "process", "-i", str(input_file), "-o", str(tmp_path / "out"),
+        "--auto-merge-mode", "chunks", "--chapters-per-volume", "0",
+    ])
+    assert bad.exit_code != 0
+    assert "chapters-per-volume" in bad.output
+
+    bad_neg = runner.invoke(cli, [
+        "process", "-i", str(input_file), "-o", str(tmp_path / "out"),
+        "--chapters-per-volume", "-2",
+    ])
+    assert bad_neg.exit_code != 0
+
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"):
+        ok = runner.invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"),
+            "--auto-merge-mode", "chunks",
+            "--chapters-per-volume", "5",
+            "--volume-mapping", str(mapping_file),
+            "--allow-estimated-fallback",
+        ])
+    assert ok.exit_code == 0, ok.output
+    kwargs = pipeline.call_args.kwargs
+    assert kwargs["auto_merge_mode"] == "chunks"
+    assert kwargs["chapters_per_volume"] == 5
+    assert kwargs["volume_mapping"] == str(mapping_file)
+    assert kwargs["allow_estimated_fallback"] is True
+
+
+def test_colab_run_validates_and_forwards_auto_merge_options():
+    runner = CliRunner()
+    bad = runner.invoke(cli, [
+        "colab-run", "-i", "Manga", "-o", "Out",
+        "--auto-merge-mode", "chunks", "--chapters-per-volume", "0",
+    ])
+    assert bad.exit_code != 0
+    assert "chapters-per-volume" in bad.output
+
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as mock_run:
+        ok = runner.invoke(cli, [
+            "colab-run", "-i", "Manga", "-o", "Out",
+            "--auto-merge-mode", "off_single",
+            "--chapters-per-volume", "8",
+            "--volume-mapping", "MyDrive/map.json",
+            "--allow-estimated-fallback",
+        ])
+    assert ok.exit_code == 0, ok.output
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["auto_merge_mode"] == "off_single"
+    assert kwargs["chapters_per_volume"] == 8
+    assert kwargs["volume_mapping"] == "MyDrive/map.json"
+    assert kwargs["allow_estimated_fallback"] is True

@@ -194,3 +194,179 @@ def test_pipeline_records_batch_failures_while_continuing():
         assert pipeline.last_failures == [
             {"item": str(input_dir / "broken"), "error": "invalid archive"}
         ]
+
+
+def _make_fake_pipeline(**kwargs):
+    defaults = dict(device="cpu", kindle_profile="KPW5", output_format="CBZ", keep_upscaled_cbz=False, workers=1)
+    defaults.update(kwargs)
+    pipeline = MangaPipeline(**defaults)
+
+    def fake_upscale(images, output_dir):
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for img in images:
+            dst = output_dir / img.name
+            shutil.copy2(img, dst)
+            out.append(dst)
+        return out
+
+    pipeline.upscaler.upscale_batch = fake_upscale
+    return pipeline
+
+
+def _make_nested_bundle(tmp_path: Path, name: str, count: int, as_cbz: bool = True) -> Path:
+    import zipfile
+    bundle_dir = tmp_path / f"{name}_src"
+    bundle_dir.mkdir()
+    bundle_path = tmp_path / f"{name}.zip"
+    with zipfile.ZipFile(bundle_path, "w") as zf:
+        for ch in range(1, count + 1):
+            ch_dir = bundle_dir / f"Ch_{ch:02d}"
+            ch_dir.mkdir()
+            img_path = ch_dir / "page_01.jpg"
+            Image.new("RGB", (12, 16), color=(ch * 30, 10, 10)).save(img_path)
+            if as_cbz:
+                cbz_path = bundle_dir / f"Ch_{ch:02d}.cbz"
+                create_cbz_archive(ch_dir, cbz_path)
+                zf.write(cbz_path, f"Ch_{ch:02d}.cbz")
+            else:
+                zf.write(img_path, f"Ch_{ch:02d}/page_01.jpg")
+    return bundle_path
+
+
+def test_pipeline_validates_auto_merge_options():
+    with pytest.raises(ValueError, match="auto_merge_mode"):
+        MangaPipeline(auto_merge_mode="invalid")
+    with pytest.raises(ValueError, match="chapters_per_volume"):
+        MangaPipeline(chapters_per_volume=-1)
+    with pytest.raises(ValueError, match="chapters_per_volume"):
+        MangaPipeline(auto_merge_mode="chunks", chapters_per_volume=0)
+
+
+def test_pipeline_official_zero_volumes_fails_explicitly(monkeypatch, tmp_path):
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_chapter_mapping", classmethod(lambda cls, t, meta=None: None))
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    bundle = _make_nested_bundle(tmp_path, "UnknownManga", 2, as_cbz=True)
+    pipeline = _make_fake_pipeline(auto_merge_mode="official")
+
+    with pytest.raises(RuntimeError, match="0 volumes"):
+        pipeline.process_item(bundle, tmp_path / "out_item")
+
+    in_dir = tmp_path / "dir_in"
+    in_dir.mkdir()
+    shutil.copy2(bundle, in_dir / "UnknownManga.zip")
+    results = pipeline.process_directory(in_dir, tmp_path / "out_dir")
+    assert results == []
+    assert len(pipeline.last_failures) == 1
+    assert "0 volumes" in pipeline.last_failures[0]["error"]
+
+
+def test_pipeline_chunks_bundle_collects_all_volumes_in_process_directory(monkeypatch, tmp_path):
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    bundle = _make_nested_bundle(tmp_path, "MySeries", 3, as_cbz=True)
+    shutil.copy2(bundle, in_dir / "MySeries.zip")
+
+    out_dir = tmp_path / "out"
+    pipeline = _make_fake_pipeline(auto_merge_mode="chunks", chapters_per_volume=2)
+    results = pipeline.process_directory(in_dir, out_dir)
+
+    assert len(results) == 2
+    assert sorted(p.name for p in out_dir.glob("*.cbz")) == ["MySeries_Vol_01.cbz", "MySeries_Vol_02.cbz"]
+
+
+def test_pipeline_off_chapters_skips_volume_merger(monkeypatch, tmp_path):
+    from kira.merger import VolumeMerger
+
+    def fail_merger(*args, **kwargs):
+        raise AssertionError("VolumeMerger must not be called in off_chapters mode")
+
+    monkeypatch.setattr(VolumeMerger, "merge_all_volumes", fail_merger)
+
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    bundle = _make_nested_bundle(tmp_path, "SplitSeries", 2, as_cbz=False)
+    shutil.copy2(bundle, in_dir / "SplitSeries.zip")
+
+    out_dir = tmp_path / "out"
+    pipeline = _make_fake_pipeline(auto_merge_mode="off_chapters")
+    results = pipeline.process_directory(in_dir, out_dir)
+
+    assert len(results) == 2
+    assert sorted(p.name for p in out_dir.glob("*.cbz")) == ["Ch_01.cbz", "Ch_02.cbz"]
+
+
+@pytest.mark.parametrize("as_cbz", [True, False])
+def test_pipeline_off_single_combines_bundle_without_volume_merger(monkeypatch, tmp_path, as_cbz):
+    import zipfile
+    from kira.merger import VolumeMerger
+
+    def fail_merger(*args, **kwargs):
+        raise AssertionError("VolumeMerger must not be called in off_single mode")
+
+    monkeypatch.setattr(VolumeMerger, "merge_all_volumes", fail_merger)
+
+    bundle = _make_nested_bundle(tmp_path, "SingleBook", 3, as_cbz=as_cbz)
+    out_dir = tmp_path / "out"
+    pipeline = _make_fake_pipeline(auto_merge_mode="off_single")
+    stat = pipeline.process_item(bundle, out_dir)
+
+    assert stat["pages"] == 3
+    out_cbz = out_dir / "SingleBook.cbz"
+    assert out_cbz.is_file()
+    with zipfile.ZipFile(out_cbz) as zf:
+        images = [n for n in zf.namelist() if n.endswith(".jpg")]
+        assert len(images) == 3
+
+
+def test_pipeline_directory_off_chapters_off_single_and_custom_mapping(monkeypatch, tmp_path):
+    import zipfile
+    from kira.merger import VolumeMerger
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    chapters_dir = tmp_path / "LooseSeries"
+    chapters_dir.mkdir()
+    for ch in (1, 2):
+        ch_folder = chapters_dir / f"Ch_{ch:02d}"
+        ch_folder.mkdir()
+        Image.new("RGB", (10, 12), color=(ch * 40, 0, 0)).save(ch_folder / "01.jpg")
+        create_cbz_archive(ch_folder, chapters_dir / f"Ch_{ch:02d}.cbz")
+        shutil.rmtree(ch_folder)
+
+    # 1. off_chapters on directory
+    out_ch = tmp_path / "out_chapters"
+    p_ch = _make_fake_pipeline(auto_merge_mode="off_chapters")
+    res_ch = p_ch.process_directory(chapters_dir, out_ch)
+    assert len(res_ch) == 2
+    assert sorted(p.name for p in out_ch.glob("*.cbz")) == ["Ch_01.cbz", "Ch_02.cbz"]
+
+    # 2. off_single on directory
+    out_single = tmp_path / "out_single"
+    p_single = _make_fake_pipeline(auto_merge_mode="off_single")
+    res_single = p_single.process_directory(chapters_dir, out_single)
+    assert len(res_single) == 1
+    assert (out_single / "LooseSeries.cbz").is_file()
+    with zipfile.ZipFile(out_single / "LooseSeries.cbz") as zf:
+        assert len([n for n in zf.namelist() if n.endswith(".jpg")]) == 2
+
+    # 3. custom volume_mapping file path in official mode
+    mapping_file = tmp_path / "custom_map.json"
+    mapping_file.write_text('{"1": [1, 2]}', encoding="utf-8")
+    out_map = tmp_path / "out_map"
+    p_map = _make_fake_pipeline(auto_merge_mode="official", volume_mapping=str(mapping_file))
+    res_map = p_map.process_directory(chapters_dir, out_map)
+    assert len(res_map) == 1
+    assert (out_map / "LooseSeries_Vol_01.cbz").is_file()
