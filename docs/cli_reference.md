@@ -32,7 +32,7 @@ kira process [OPÇÕES]
 
 | Flag / Parâmetro | Tipo | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`) ou pasta contendo volumes/capítulos. |
+| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf`) ou pasta contendo volumes/capítulos. |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de destino para os e-books gerados. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA (`RealESRGAN_x4plus_anime_6B`, `realesr-animevideov3`, `RealESRGAN_x4plus`). |
 | `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` usa o preset recomendado da GPU detectada (`detect_gpu_profile()`). |
@@ -171,7 +171,7 @@ kira merge-volumes [OPÇÕES]
 
 | Flag / Parâmetro | Tipo | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta contendo os capítulos soltos (`.cbz`, `.zip` ou pastas). |
+| `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta contendo os capítulos soltos (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf` ou pastas). |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta para salvar os volumes oficiais gerados. |
 | `-t, --title` | `TEXT` | `None` | *(Opcional)* Título da obra. Se omitido, o Kira detecta automaticamente! |
 | `-m, --mapping` | `TEXT` | `None` | *(Opcional)* Caminho para arquivo YAML/JSON com divisão customizada. |

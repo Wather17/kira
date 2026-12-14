@@ -37,7 +37,8 @@ jobs:
             click \
             rich \
             tqdm \
-            rarfile
+            rarfile \
+            "pypdfium2>=4.0"
 
       - name: Run tests
         run: python -m pytest tests/ -q

@@ -251,3 +251,54 @@ def test_7z_listing_accepts_empty_directory_size(tmp_path, monkeypatch):
     listing = "----------\nPath = Chapter\nSize = \nAttributes = D\n\nPath = Chapter/01.jpg\nSize = 5\n"
     monkeypatch.setattr("kira.extractor.subprocess.run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, listing, ""))
     MangaExtractor(tmp_path, max_total_uncompressed=5)._validate_7z_listing("/usr/bin/7z", tmp_path / "book.rar")
+
+
+def test_extract_pdf_pages_in_document_order(tmp_path):
+    source = tmp_path / "volume.PDF"
+    with Image.new("RGB", (60, 72), "red") as first, Image.new("RGB", (60, 72), "blue") as second:
+        first.save(source, "PDF", save_all=True, append_images=[second])
+
+    target, pages = MangaExtractor(temp_dir=tmp_path / "work", pdf_dpi=144).extract(source)
+    assert [page.name for page in pages] == ["page_0001.jpg", "page_0002.jpg"]
+    for index, page in enumerate(pages):
+        assert page.parent == target
+        with Image.open(page) as image:
+            assert image.mode == "RGB"
+            assert image.size == (120, 144)
+            pixel = image.getpixel((30, 30))
+            assert pixel[2 * index] > 245
+            assert pixel[2 * (1 - index)] < 10
+
+    with pytest.raises(ValueError, match="2 pages, exceeding the limit of 1"):
+        MangaExtractor(temp_dir=tmp_path / "work", max_zip_entries=1).extract(source)
+    assert not target.exists()
+
+
+def test_invalid_pdf_and_missing_pdfium(tmp_path, monkeypatch):
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"not a PDF")
+    extractor = MangaExtractor(temp_dir=tmp_path / "work")
+    with pytest.raises(ValueError, match="Could not render PDF broken.pdf"):
+        extractor.extract(source)
+    monkeypatch.setattr("kira.extractor.pypdfium2", None)
+    with pytest.raises(RuntimeError, match="Install pypdfium2 to process PDF manga inputs"):
+        extractor.extract(source)
+
+
+def test_extract_pdf_with_no_pages(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    source = tmp_path / "empty.pdf"
+    source.touch()
+    document = MagicMock()
+    document.__len__.return_value = 0
+    monkeypatch.setattr("kira.extractor.pypdfium2.PdfDocument", lambda path: document)
+    with pytest.raises(ValueError, match="contains no pages"):
+        MangaExtractor(temp_dir=tmp_path / "work").extract(source)
+    document.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("dpi", [71, 601, 72.5])
+def test_extract_pdf_invalid_dpi(tmp_path, dpi):
+    with pytest.raises(ValueError, match="pdf_dpi"):
+        MangaExtractor(temp_dir=tmp_path / "work", pdf_dpi=dpi)

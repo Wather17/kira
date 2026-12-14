@@ -226,9 +226,10 @@ class VolumeMerger:
         pat_paren = rf"\([\s_\-\.]*0*{chapter_num}(?!\d)[\s_\-\.]*\)"
         pat_bracket = rf"\[[\s_\-\.]*0*{chapter_num}(?!\d)[\s_\-\.]*\]"
 
-        candidates = list(chapters_dir.iterdir())
-        if any(c.is_dir() for c in candidates):
-            candidates = [f for f in chapters_dir.rglob("*") if (f.is_file() and f.suffix.lower() in ('.cbz', '.zip', '.cbr', '.rar')) or f.is_dir()]
+        candidates = [
+            entry for entry in chapters_dir.rglob("*")
+            if entry.is_dir() or (entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS)
+        ]
 
         for item in natural_sort_filenames(candidates):
             name_lower = item.name.lower()

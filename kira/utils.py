@@ -13,7 +13,7 @@ from typing import List, Union
 from natsort import natsorted
 
 SUPPORTED_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff')
-SUPPORTED_ARCHIVE_EXTS = ('.cbz', '.zip', '.cbr', '.rar')
+SUPPORTED_ARCHIVE_EXTS = ('.cbz', '.zip', '.cbr', '.rar', '.pdf')
 
 
 _SUPPRESS_LOCK = threading.Lock()
