@@ -37,10 +37,18 @@ Se você preferir uma interface visual em células interativas:
 1. Abra o arquivo [`Kira_Manga_Pipeline.ipynb`](file:///home/henrique/projetos/kira/Kira_Manga_Pipeline.ipynb) no [Google Colab Web](https://colab.research.google.com).
 2. Selecione o ambiente de execução com GPU:
    - Menu: **Ambiente de Execução** ➔ **Alterar tipo de ambiente de execução** ➔ **L4 GPU** (recomendado no Colab Pro / Compute Units) ou **T4 GPU** (tier gratuito).
-3. Execute as células sequencialmente:
-   - **Célula 1**: Montagem do Google Drive (`drive.mount('/content/drive')`).
-   - **Célula 2**: Bootstrap único do Kira, dependências, ferramentas de arquivo e KCC. A célula valida o checkout, as dependências, o import do pipeline e a versão do KCC antes de concluir.
-   - **Célula 3**: Formulário de configuração e execução do pipeline em lote apontando para suas pastas. Marque `Resume_Progress` para manter o manifesto de retomada em `Kindle_Output_Folder/.kira`.
+3. Navegue pelo índice lateral (*Table of Contents*) e execute as células de código sequencialmente:
+   - **Passo 1 (`Montar o Google Drive`)**: Montagem do Google Drive (`drive.mount('/content/drive')`).
+   - **Passo 2 (`Instalar e Validar o Kira`)**: Bootstrap único do Kira, dependências, ferramentas de arquivo e KCC. A célula valida o checkout, as dependências, o import do pipeline e a versão do KCC antes de concluir.
+   - **Guia Rápido (`Perfis de Kindle e Receitas Prontas`)**: Célula Markdown com blocos recolhíveis (`<details>`) contendo a tabela completa de códigos de `Kindle_Device` (perfis oficiais + aliases legados) e receitas prontas de combinação de parâmetros.
+   - **Passo 3 (`Configurar e Executar o Pipeline`)**: Formulário único com micro-ajudas inline (`#@markdown`), *placeholders* nos campos de caminho e os 36 parâmetros organizados em 7 grupos progressivos (do essencial ao avançado):
+     1. **Pastas no Google Drive (Essencial)**: `Manga_Input_Folder`, `Kindle_Output_Folder`.
+     2. **Kindle e Formato de Saída (KCC)**: `Kindle_Device`, `Output_Format`, `Cropping_Mode`, `Preserve_Margin`, `Gamma_Correction`.
+     3. **Canvas Fixo de Margens (K11 + EPUB)**: `Canvas_Mode` e as 4 margens percentuais.
+     4. **Upscale com IA (Real-ESRGAN) e Imagem**: `RealESRGAN_Model`, `Smart_Upscale_Min_Dim`, `Max_Dimension_Px`, `Auto_Levels_EInk`, `Grayscale_EInk`, `GPU_Tile_Size`, `Concurrent_Workers`.
+     5. **Agrupamento em Volumes (Auto-Merge)**: `Auto_Merge_Mode`, `Chapters_Per_Volume`, `Allow_Estimated_Fallback`, `Volume_Mapping_File`.
+     6. **Execução do Lote, Limite do Kindle e Retomada**: `Dry_Run`, `Strict_Chapters`, `Resume_Progress`, `Size_Guard_Mode`, `Max_EPUB_MB`, `Keep_Upscaled_CBZ`, `Write_Batch_Report`, `Create_Batch_Zip` (marque `Resume_Progress` para manter o manifesto em `Kindle_Output_Folder/.kira`).
+     7. **Performance: Paralelismo e Governador de VRAM (Avançado)**: `Parallel_Volumes`, `GPU_Concurrency`, `Adaptive_VRAM_Governor`, `VRAM_High_Watermark_Pct`, `VRAM_Low_Watermark_Pct`.
 
 Com retomada habilitada, cada item/volume concluído é validado e registrado no destino persistente. Depois de uma interrupção ou perda do runtime, execute novamente com o mesmo destino e configuração: volumes completos são verificados e pulados; o volume que estava em execução é refeito por inteiro, incluindo todas as páginas. Não há checkpoint por página. Não use duas sessões no mesmo destino ao mesmo tempo. Arquivos existentes sem correspondência comprovada no manifesto são preservados e reportados como conflito.
 
@@ -56,7 +64,7 @@ O bootstrap também instala `jedi`, exigido pelo IPython preinstalado no Colab, 
 
 Na célula de configuração, `Cropping_Mode` usa `0` para preservar a página, `1` para remover margens e `2` para remover margens e numeração. Os formatos interativos são `EPUB`, `CBZ` e `KFX`; `AZW3` e `MOBI` são aliases legados da CLI e são convertidos para `EPUB`.
 
-Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **Configurações de Volumes (Auto-Merge)** oferece:
+Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **5. Agrupamento em Volumes (Auto-Merge)** oferece:
 - `Auto_Merge_Mode`: `official` (padrão; usa `Volume_Mapping_File`, catálogo local, Wikipédia e MangaDex, falhando explicitamente caso 0 volumes sejam gerados sem fallback), `chunks` (blocos fixos de `Chapters_Per_Volume`, recomendado para obras grandes sem divisão oficial pelo limite de 200 MB do Send to Kindle), `off_chapters` (1 livro por capítulo) e `off_single` (concatena todos os capítulos em 1 livro único).
 - `Chapters_Per_Volume`, `Allow_Estimated_Fallback` e `Volume_Mapping_File`: permitem controlar blocos fixos, estimativa por metadados ou arquivo JSON/YAML no Drive.
 - Se qualquer item falhar (inclusive falha de auto-merge com 0 volumes), a célula interrompe com `RuntimeError` listando os erros em vez de reportar sucesso.
@@ -71,7 +79,7 @@ Marque `Dry_Run` para visualizar itens, mapeamento, avisos de capítulos e a aç
 
 Com `Write_Batch_Report = True`, a célula grava `batch_report.md` na pasta de saída do Drive e mostra o caminho. O relatório registra resultados, avisos e falhas antes de você encerrar a sessão. Para desativá-lo pela CLI remota, use `kira colab-run --no-report`.
 
-Na seção **Paralelismo de Volumes e Governador de VRAM** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
+Na seção **7. Performance: Paralelismo e Governador de VRAM (Avançado)** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
 - `Parallel_Volumes = "auto"` e `GPU_Concurrency = "auto"` detectam a GPU do runtime automaticamente:
   - **T4 (16 GB)**: `2` volumes em paralelo / `1` slot GPU (overlap GPU×CPU puro — enquanto o Volume 1 converte no KCC/Canvas/CBZ na CPU, o Volume 2 já inicia o upscale na GPU).
   - **L4 (24 GB)**: `2` volumes em paralelo / `2` slots GPU com instâncias isoladas de `RealESRGANer` + overlap GPU×CPU.
