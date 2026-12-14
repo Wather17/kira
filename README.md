@@ -33,7 +33,7 @@
 
 ```mermaid
 flowchart LR
-    A["📦 Entrada\n(.cbz, .zip, .rar ou pastas)"] --> B["🔍 Extração & Detecção\n(MangaExtractor)"]
+    A["📦 Entrada\n(.cbz, .zip, .cbr, .rar, .pdf ou pastas)"] --> B["🔍 Extração & Detecção\n(MangaExtractor)"]
     B --> C["🌐 Metadados & Capas HD\n(AniList & MangaDex)"]
     C --> D["📚 Organização Comercial\n(VolumeMerger + ComicInfo.xml)"]
     D --> E["🤖 Upscale com IA\n(Real-ESRGAN / PyTorch)"]

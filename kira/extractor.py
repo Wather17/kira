@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import dataclass
 import os
 import re
@@ -5,9 +6,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from threading import Lock
 import zipfile
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
+
+try:
+    import pypdfium2
+except ImportError:
+    pypdfium2 = None
 
 try:
     import rarfile
@@ -18,6 +25,9 @@ from kira.utils import SUPPORTED_ARCHIVE_EXTS, get_image_files, get_safe_temp_di
 
 MAX_ZIP_ENTRIES = 100_000
 MAX_TOTAL_UNCOMPRESSED_BYTES = 40 * 1024**3
+
+# PDFium requires serialized API calls across threads.
+_PDFIUM_LOCK = Lock()
 
 
 
@@ -32,14 +42,18 @@ class _ListedRarMember:
 
 
 class MangaExtractor:
-    """Handles unpacking manga archives (CBZ, ZIP, CBR, RAR) or directory scans."""
+    """Extract pages from manga archives, PDFs or image folders."""
 
     def __init__(
         self,
         temp_dir: Optional[Union[str, Path]] = None,
         max_zip_entries: int = MAX_ZIP_ENTRIES,
         max_total_uncompressed: int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        pdf_dpi: int = 200,
     ):
+        if not isinstance(pdf_dpi, int) or not 72 <= pdf_dpi <= 600:
+            raise ValueError("pdf_dpi must be an integer between 72 and 600.")
+        self.pdf_dpi = pdf_dpi
         self.temp_dir = Path(temp_dir) if temp_dir else get_safe_temp_dir("extracted")
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.max_zip_entries = max_zip_entries
@@ -77,6 +91,12 @@ class MangaExtractor:
             self._extract_zip(source, target_dir)
         elif suffix in ('.cbr', '.rar'):
             self._extract_rar(source, target_dir)
+        elif suffix == '.pdf':
+            try:
+                self._extract_pdf(source, target_dir)
+            except Exception:
+                self.cleanup(target_dir)
+                raise
 
         images = get_image_files(target_dir)
         
@@ -96,6 +116,34 @@ class MangaExtractor:
 
         return target_dir, images
 
+
+    def _extract_pdf(self, pdf_path: Path, output_dir: Path) -> None:
+        """Render and release one PDF page at a time."""
+        if pypdfium2 is None:
+            raise RuntimeError("Install pypdfium2 to process PDF manga inputs")
+
+        try:
+            with _PDFIUM_LOCK, closing(pypdfium2.PdfDocument(str(pdf_path))) as document:
+                page_count = len(document)
+                if page_count == 0:
+                    raise ValueError(f"PDF {pdf_path.name} contains no pages.")
+                if page_count > self.max_zip_entries:
+                    raise ValueError(
+                        f"PDF {pdf_path.name} has {page_count} pages, exceeding "
+                        f"the limit of {self.max_zip_entries}."
+                    )
+                for index in range(page_count):
+                    with closing(document[index]) as page:
+                        with closing(page.render(scale=self.pdf_dpi / 72.0)) as bitmap:
+                            with bitmap.to_pil() as image:
+                                output = output_dir / f"page_{index + 1:04d}.jpg"
+                                if image.mode == "RGB":
+                                    image.save(output, quality=95)
+                                else:
+                                    with image.convert("RGB") as rgb:
+                                        rgb.save(output, quality=95)
+        except pypdfium2.PdfiumError as exc:
+            raise ValueError(f"Could not render PDF {pdf_path.name}: {exc}") from exc
 
     def _validate_zip_member(self, member: zipfile.ZipInfo) -> None:
         """Reject archive members with unsafe paths or symlinks."""

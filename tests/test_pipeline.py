@@ -452,3 +452,21 @@ def test_process_directory_cleans_merged_volume_workdir(tmp_path, monkeypatch, f
     assert list(temp_root.iterdir()) == []
     assert bool(results) == (failure_stage is None)
     assert bool(pipeline.last_failures) == (failure_stage is not None)
+
+
+def test_pipeline_supports_pdf_file_and_batch(tmp_path):
+    source_dir = tmp_path / "inputs"
+    source_dir.mkdir()
+    source = source_dir / "Volume_01.pdf"
+    with Image.new("RGB", (36, 54), "blue") as first, Image.new("RGB", (36, 54), "red") as second:
+        first.save(source, "PDF", save_all=True, append_images=[second])
+
+    pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ")
+    single = pipeline.process_item(source, tmp_path / "single")
+    batch = pipeline.process_directory(source_dir, tmp_path / "batch", resume=True)
+
+    assert len(batch) == 1
+    for result in (single, batch[0]):
+        assert result["pages"] == 2
+        assert Path(result["output"]).is_file()
+        assert Path(result["output"]).suffix == ".cbz"

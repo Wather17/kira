@@ -70,12 +70,22 @@ Você verá a tela de boas-vindas com todos os subcomandos disponíveis (`proces
 
 ## 3. Primeiro Teste Local: Processando um Mangá
 
-### Cenário A: Processar um Volume Completo (`.cbz`, `.zip` ou pasta)
+### Cenário A: Processar um Volume Completo (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf` ou pasta)
 Crie as pastas padrão ou aponte diretamente para os seus arquivos:
 ```bash
 # Processar um arquivo único para Kindle Paperwhite 5 em EPUB
 kira process -i "./meu_manga_vol_01.cbz" -o "./saida_kindle" -p KPW5 -f EPUB
 ```
+
+Um PDF também pode ser usado como entrada, inclusive como capítulo avulso.
+O Kira renderiza as páginas em ordem a 200 DPI com `pypdfium2` e rejeita PDFs
+sem páginas, corrompidos ou protegidos por senha.
+
+```bash
+kira process -i "./meu_manga_vol_01.pdf" -o "./saida_kindle" -f CBZ
+```
+
+O comando gera `meu_manga_vol_01.cbz` na pasta de saída.
 
 ### Cenário B: Processar uma Pasta Inteira em Lote
 ```bash

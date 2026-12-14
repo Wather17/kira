@@ -435,7 +435,7 @@ def colab_setup():
         "basicsr @ git+https://github.com/Disty0/BasicSR.git@23c1fb6f5c559ef5ce7ad657f2fa56e41b121754",
         "realesrgan>=0.3.0", "natsort>=8.0.0", "tqdm>=4.64.0", "Pillow>=9.0.0",
         "opencv-python>=4.5.0", "rich>=12.0.0", "click>=8.0.0", "PyYAML>=6.0",
-        "rarfile>=4.0", "requests>=2.28.0", "jedi>=0.16", kcc_source,
+        "rarfile>=4.0", "pypdfium2>=4.0", "requests>=2.28.0", "jedi>=0.16", kcc_source,
     ]
     pip_cmd = [sys.executable, "-m", "pip", "install", "-q", *packages]
 

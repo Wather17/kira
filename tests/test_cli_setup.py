@@ -32,6 +32,7 @@ def test_colab_setup_installs_validated_dependencies_and_checks_kcc(setup_calls)
     assert pip[:5] == [sys.executable, "-m", "pip", "install", "-q"]
     assert "basicsr @ git+https://github.com/Disty0/BasicSR.git@23c1fb6f5c559ef5ce7ad657f2fa56e41b121754" in pip
     assert "requests>=2.28.0" in pip
+    assert "pypdfium2>=4.0" in pip
     assert "jedi>=0.16" in pip
     assert "git+https://github.com/ciromattia/kcc.git" in pip
     assert update == ["apt-get", "update", "-qq"]

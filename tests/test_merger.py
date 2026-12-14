@@ -384,3 +384,26 @@ def test_merge_volume_cleans_chapter_extractions(tmp_path, monkeypatch, broken_c
             assert archive.namelist() == ["0001.png", "0002.png", "ComicInfo.xml"]
 
     assert list(temp_root.iterdir()) == []
+
+
+def test_merge_pdf_chapters(tmp_path):
+    import zipfile
+    from PIL import Image
+    from kira.merger import discover_chapter_items
+
+    chapters = tmp_path / "chapters"
+    nested = chapters / "scans"
+    nested.mkdir(parents=True)
+    with Image.new("RGB", (36, 48), "white") as page:
+        first = nested / "Chapter_01.PDF"
+        second = nested / "Chapter_02.pdf"
+        for source in (first, second):
+            page.save(source, "PDF")
+
+    merger = VolumeMerger("Example")
+    assert discover_chapter_items(chapters) == [first, second]
+    matches = merger.find_chapter_files(chapters, 1) + merger.find_chapter_files(chapters, 2)
+    assert matches == [first, second]
+    volume = merger.merge_chapter_group(1, matches, tmp_path / "volumes", meta={}, vol_covers={})
+    with zipfile.ZipFile(volume) as archive:
+        assert sum(name.endswith(".jpg") for name in archive.namelist()) == 2
