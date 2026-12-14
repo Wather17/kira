@@ -999,3 +999,30 @@ def test_combined_batch_can_use_inputs_with_the_same_title(tmp_path):
     result, = pipeline.process_directory(source, out)
     assert result["pages"] == 2
     assert Path(result["output"]).is_file()
+
+
+def test_book_titles_containing_chapter_prefix_letters_stay_independent(tmp_path):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    for title in ("Classic 01", "Classic 02"):
+        book = _make_cbz(tmp_path, title, 1)
+        book.rename(source / book.name)
+    output = tmp_path / "output"
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ", smart_upscale_min_dim=1)
+    with patch.object(pipeline, "_merge_chapters_dir") as merge:
+        plan = pipeline.plan_batch(source, output)
+        results = pipeline.process_directory(source, output)
+    merge.assert_not_called()
+    assert [item["title"] for item in plan["items"]] == ["Classic 01", "Classic 02"]
+    assert [Path(item["output"]).name for item in results] == ["Classic 01.cbz", "Classic 02.cbz"]
+
+
+def test_explicit_chapter_prefix_and_shorthand_trigger_grouping(tmp_path):
+    for name in ("Story_Chapter_01", "Story_C02"):
+        chapter = tmp_path / name
+        chapter.mkdir()
+        Image.new("RGB", (10, 10), "white").save(chapter / "001.png")
+    pipeline = MangaPipeline(output_format="CBZ", volume_mapping={1: [1, 2]})
+    plan = pipeline.plan_batch(tmp_path, tmp_path / "output")
+    assert len(plan["items"]) == 1
+    assert plan["items"][0]["chapters"] == ["Story_Chapter_01", "Story_C02"]

@@ -457,3 +457,16 @@ def test_volume_plan_records_actual_online_mapping_source(tmp_path, monkeypatch,
     merger = VolumeMerger("Unknown Test Series")
     assert len(merger.plan_volumes(tmp_path)) == 1
     assert merger.last_mapping_source == expected
+
+
+def test_find_chapter_files_requires_prefix_at_a_word_boundary(tmp_path):
+    from kira.merger import has_chapter_prefix
+
+    explicit = ["Story_Chapter_01.cbz", "C01.cbz", "Chapter-01.cbr", "Capítulo 01.pdf"]
+    ordinary = ["Classic 01.cbz", "Tech 01.cbz"]
+    for name in explicit + ordinary:
+        (tmp_path / name).touch()
+
+    assert {path.name for path in VolumeMerger().find_chapter_files(tmp_path, 1)} == set(explicit)
+    assert all(has_chapter_prefix(name) for name in explicit)
+    assert not any(has_chapter_prefix(name) for name in ordinary)
