@@ -124,5 +124,5 @@ Meu Drive/
 ---
 
 ## 💰 Dicas para Economia de Recursos
-- Sempre utilize a flag padrão `--auto-stop` no `kira colab-run` para garantir que a VM seja desligada assim que o último volume for convertido.
+- Com `--auto-stop` (padrão), `kira colab-run` solicita o desligamento ao terminar. Caso o Colab recuse o comando, a CLI mostra o erro da tentativa e retorna um código diferente de zero, mesmo quando os livros já foram gerados.
 - Se estiver processando uma coleção muito grande (+1.000 páginas), a GPU **L4** ou **A100** oferece até 3x mais velocidade na passagem dos modelos neurais.

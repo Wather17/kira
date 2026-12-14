@@ -275,6 +275,7 @@ def run_pipeline_on_colab(
         console.print(f"[bold red]Failed to launch Colab session:[/bold red] {e}")
         return False
 
+    stopped = True
     try:
         # Step 2: Run pipeline remotely on GPU VM
         console.print(f"[bold cyan][Kira Remote][/bold cyan] Executing Kira Pipeline for '{input_path}' -> '{output_dir}'...")
@@ -328,19 +329,28 @@ def run_pipeline_on_colab(
                     print(line, end="")
             proc.wait()
 
-            if proc.returncode == 0:
-                console.print(f"[bold green]✓ Kira Remote processing complete for '{session_name}'![/bold green]")
-                return True
-            else:
+            processed = proc.returncode == 0
+            if not processed:
                 console.print(f"[bold red]✗ Remote processing exited with code {proc.returncode}[/bold red]")
-                return False
         finally:
             if os.path.exists(temp_script_path):
                 os.remove(temp_script_path)
-
-
     finally:
         if auto_stop:
             console.print(f"[bold cyan][Kira Remote][/bold cyan] Stopping GPU session '{session_name}' to release compute...")
-            cmd_stop = [colab_bin, "stop", "-s", session_name]
-            subprocess.run(cmd_stop, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                response = subprocess.run(
+                    [colab_bin, "stop", "-s", session_name], capture_output=True, text=True,
+                )
+                stopped = response.returncode == 0
+                if not stopped:
+                    detail = response.stderr.strip() or response.stdout.strip() or f"exit code {response.returncode}"
+            except OSError as exc:
+                stopped = False
+                detail = str(exc)
+            if not stopped:
+                console.print(f"Failed to stop GPU session '{session_name}': {detail}", style="bold red", markup=False)
+
+    if processed and stopped:
+        console.print(f"[bold green]✓ Kira Remote processing complete for '{session_name}'![/bold green]")
+    return processed and stopped
