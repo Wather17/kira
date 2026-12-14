@@ -421,3 +421,61 @@ def test_process_unit_runs_processing_stage_outside_manifest_lock(tmp_path):
     manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["items"]) == 2
     assert all(rec["status"] == "completed" for rec in manifest["items"].values())
+
+
+@pytest.mark.parametrize("second_config", ["initial-config", "different-config"])
+def test_concurrent_execution_preserves_the_first_completed_checkpoint(tmp_path, second_config):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    output = tmp_path / "out"
+    manifest = ResumeManifest(output)
+    label = "concurrent volume"
+    unit_id = manifest.unit_id(label)
+    fingerprint = {"source": "same-book"}
+    red_started, blue_started = Event(), Event()
+    red_ready, blue_ready = Event(), Event()
+
+    def run(color, config, started, ready):
+        def convert(stage):
+            started.set()
+            assert ready.wait(timeout=10)
+            images = stage / "images"
+            images.mkdir()
+            Image.new("RGB", (8, 8), color).save(images / "001.png")
+            artifact = create_cbz_archive(images, stage / "book.cbz")
+            return {"title": color, "output": str(artifact), "pages": 1, "requested_format": "CBZ"}
+
+        return ResumeManifest(output).process_unit(
+            item_id=unit_id, label=label, source_fingerprint=fingerprint, config_fingerprint=config,
+            stage_dir=tmp_path / color, process=convert,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        red = executor.submit(run, "red", "initial-config", red_started, red_ready)
+        blue = None
+        try:
+            assert red_started.wait(timeout=10)
+            blue = executor.submit(run, "blue", second_config, blue_started, blue_ready)
+            assert blue_started.wait(timeout=10)
+            red_ready.set()
+            result = red.result(timeout=10)
+            assert result["resume_state"] == "processed"
+            checkpoint = ResumeManifest(output).get_item(unit_id)
+            assert checkpoint["status"] == "completed"
+            published = Path(result["output"]).read_bytes()
+        finally:
+            red_ready.set()
+            blue_ready.set()
+        if second_config == "initial-config":
+            reused = blue.result(timeout=10)
+            assert reused["resume_state"] == "skipped"
+            assert reused["title"] == "red"
+        else:
+            with pytest.raises(ResumeError, match="Input or configuration changed"):
+                blue.result(timeout=10)
+
+    reloaded = ResumeManifest(output)
+    assert reloaded.get_item(unit_id) == checkpoint
+    assert reloaded.can_skip(label, fingerprint, "initial-config")
+    assert Path(result["output"]).read_bytes() == published

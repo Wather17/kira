@@ -314,6 +314,71 @@ class ResumeManifest:
     def unit_id(label: str) -> str:
         return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
+    def _reuse_checkpoint(
+        self, item_id: str, label: str, source_fingerprint: dict, config_fingerprint: str,
+    ) -> Optional[dict]:
+        """Resolve existing publication state while the manifest lock is held."""
+        old = self.get_item(item_id)
+        if old and old.get("status") in {"completed", "completed_fallback"}:
+            if old.get("input") == source_fingerprint and old.get("config") == config_fingerprint:
+                existing_artifacts = [
+                    Path(artifact["path"])
+                    for artifact in old.get("artifacts", [])
+                    if Path(artifact.get("path", "")).exists()
+                ]
+                if existing_artifacts:
+                    try:
+                        for artifact in old.get("artifacts", []):
+                            path = Path(artifact["path"])
+                            actual = validate_artifact(path, artifact.get("pages"))
+                            if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                                raise ResumeError(f"Recorded output changed: {path}")
+                    except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+                        # A corrupt or changed completed artifact is a conflict, never an overwrite.
+                        raise ResumeError(f"Completed output for {label} is invalid or changed; preserving it")
+                    for artifact in old.get("artifacts", []):
+                        path = Path(artifact["path"])
+                        if not path.exists():
+                            raise ResumeError(f"Completed output set is incomplete; preserving remaining files: {label}")
+                    result = old["result"].copy()
+                    result["resume_state"] = "skipped"
+                    result["status"] = "fallback" if old.get("fallback") else "ok"
+                    return result
+                # All outputs were removed: it is safe to recompute this unit.
+            else:
+                raise ResumeError(f"Input or configuration changed for existing output {label}; preserving it")
+
+        if old and old.get("status") == "publishing":
+            if old.get("input") != source_fingerprint or old.get("config") != config_fingerprint:
+                raise ResumeError(f"Input or configuration changed during publication for {label}; preserving outputs")
+            intended = old.get("artifacts", [])
+            existing_targets = [Path(item["path"]) for item in intended if Path(item["path"]).exists()]
+            # A previous publish can be completed after a crash only when every published file matches.
+            if intended and all(Path(item["path"]).is_file() for item in intended):
+                try:
+                    for item in intended:
+                        current = validate_artifact(Path(item["path"]), item.get("pages"))
+                        if current["sha256"] != item["sha256"]:
+                            raise ResumeError("published artifact differs")
+                    old["status"] = "completed_fallback" if old.get("fallback") else "completed"
+                    old["updated"] = datetime.now(timezone.utc).isoformat()
+                    self.save_item(item_id, old)
+                    result = old["result"].copy()
+                    result["resume_state"] = "resumed"
+                    result["status"] = "fallback" if old.get("fallback") else "ok"
+                    return result
+                except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+                    pass
+            if existing_targets:
+                raise ResumeError(f"Interrupted publication for {label} left ambiguous output(s); preserving them")
+
+        # Existing target names from any prior/unknown record are never overwritten.
+        if old:
+            for artifact in old.get("artifacts", []):
+                if Path(artifact.get("path", "")).exists():
+                    raise ResumeError(f"Existing output for {label} is not reusable; preserving it")
+        return None
+
     def process_unit(
         self,
         *,
@@ -328,65 +393,9 @@ class ResumeManifest:
     ) -> dict:
         """Run one item through staging, validation and no-clobber publication."""
         with self.locked():
-            old = self.get_item(item_id)
-            if old and old.get("status") in {"completed", "completed_fallback"}:
-                if old.get("input") == source_fingerprint and old.get("config") == config_fingerprint:
-                    existing_artifacts = [
-                        Path(artifact["path"])
-                        for artifact in old.get("artifacts", [])
-                        if Path(artifact.get("path", "")).exists()
-                    ]
-                    if existing_artifacts:
-                        try:
-                            for artifact in old.get("artifacts", []):
-                                path = Path(artifact["path"])
-                                actual = validate_artifact(path, artifact.get("pages"))
-                                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
-                                    raise ResumeError(f"Recorded output changed: {path}")
-                        except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
-                            # A corrupt or changed completed artifact is a conflict, never an overwrite.
-                            raise ResumeError(f"Completed output for {label} is invalid or changed; preserving it")
-                        for artifact in old.get("artifacts", []):
-                            path = Path(artifact["path"])
-                            if not path.exists():
-                                raise ResumeError(f"Completed output set is incomplete; preserving remaining files: {label}")
-                        result = old["result"].copy()
-                        result["resume_state"] = "skipped"
-                        result["status"] = "fallback" if old.get("fallback") else "ok"
-                        return result
-                    # All outputs were removed: it is safe to recompute this unit.
-                else:
-                    raise ResumeError(f"Input or configuration changed for existing output {label}; preserving it")
-
-            if old and old.get("status") == "publishing":
-                if old.get("input") != source_fingerprint or old.get("config") != config_fingerprint:
-                    raise ResumeError(f"Input or configuration changed during publication for {label}; preserving outputs")
-                intended = old.get("artifacts", [])
-                existing_targets = [Path(item["path"]) for item in intended if Path(item["path"]).exists()]
-                # A previous publish can be completed after a crash only when every published file matches.
-                if intended and all(Path(item["path"]).is_file() for item in intended):
-                    try:
-                        for item in intended:
-                            current = validate_artifact(Path(item["path"]), item.get("pages"))
-                            if current["sha256"] != item["sha256"]:
-                                raise ResumeError("published artifact differs")
-                        old["status"] = "completed_fallback" if old.get("fallback") else "completed"
-                        old["updated"] = datetime.now(timezone.utc).isoformat()
-                        self.save_item(item_id, old)
-                        result = old["result"].copy()
-                        result["resume_state"] = "resumed"
-                        result["status"] = "fallback" if old.get("fallback") else "ok"
-                        return result
-                    except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
-                        pass
-                if existing_targets:
-                    raise ResumeError(f"Interrupted publication for {label} left ambiguous output(s); preserving them")
-
-            # Existing target names from any prior/unknown record are never overwritten.
-            if old:
-                for artifact in old.get("artifacts", []):
-                    if Path(artifact.get("path", "")).exists():
-                        raise ResumeError(f"Existing output for {label} is not reusable; preserving it")
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            if reused is not None:
+                return reused
 
             record = {
                 "label": label,
@@ -462,6 +471,11 @@ class ResumeManifest:
             is_fallback = True
 
         with self.locked():
+            # Another execution may have published this unit while conversion ran.
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            if reused is not None:
+                return reused
+
             record.update({
                 "status": "publishing",
                 "artifacts": artifacts,
