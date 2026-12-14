@@ -187,7 +187,6 @@ class VolumeMerger:
 
     def __init__(self, manga_title: Optional[str] = None):
         self.manga_title = manga_title
-        self.extractor = MangaExtractor()
         self.last_mapping: Dict[int, List[int]] = {}
         self.last_plan: List[Dict[str, Any]] = []
 
@@ -271,18 +270,21 @@ class VolumeMerger:
         vol_temp = get_safe_temp_dir(f"vol_{volume_num:02d}")
 
         try:
+            extractor = MangaExtractor(temp_dir=vol_temp / "extracted")
+            pages_dir = vol_temp / "pages"
+            pages_dir.mkdir()
             global_page_idx = 1
             found_chapters = 0
 
             for ch_file in chapter_paths:
                 found_chapters += 1
-                _, ch_images = self.extractor.extract(ch_file)
+                _, ch_images = extractor.extract(ch_file)
 
                 # Copy images to volume temp dir with ordered sequential names
                 for img_path in ch_images:
                     ext = img_path.suffix.lower()
                     target_name = f"page_{global_page_idx:04d}{ext}"
-                    shutil.copy2(img_path, vol_temp / target_name)
+                    shutil.copy2(img_path, pages_dir / target_name)
                     global_page_idx += 1
 
             if global_page_idx == 1:
@@ -305,11 +307,11 @@ class VolumeMerger:
 
             cover_file = None
             if cover_url:
-                cover_file = vol_temp / "0000_cover.jpg"
+                cover_file = pages_dir / "0000_cover.jpg"
                 OnlineMangaProvider.download_image(cover_url, cover_file)
 
             optimize_volume_structure(
-                vol_temp,
+                pages_dir,
                 series_name=self.manga_title,
                 volume_number=volume_num,
                 author=author,
@@ -318,7 +320,7 @@ class VolumeMerger:
 
             vol_name = f"{self.manga_title}_Vol_{volume_num:02d}.cbz"
             output_cbz = out_path / vol_name
-            res = create_cbz_archive(vol_temp, output_cbz)
+            res = create_cbz_archive(pages_dir, output_cbz)
 
             if verbose:
                 print(f"[Kira Merger] Created {vol_name} ({global_page_idx - 1} pages from {found_chapters} chapters)")

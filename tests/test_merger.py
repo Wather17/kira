@@ -1,5 +1,6 @@
 import tempfile
 from pathlib import Path
+import pytest
 from PIL import Image
 from kira.merger import VolumeMerger
 from kira.utils import create_cbz_archive
@@ -348,3 +349,38 @@ def test_cli_merge_volumes_modes_and_validation(monkeypatch, tmp_path):
     assert ok.exit_code == 0, ok.output
     assert (tmp_path / "o4" / "MyManga_Vol_01.cbz").is_file()
     assert (tmp_path / "o4" / "MyManga_Vol_02.cbz").is_file()
+
+
+@pytest.mark.parametrize("broken_chapter", [False, True])
+def test_merge_volume_cleans_chapter_extractions(tmp_path, monkeypatch, broken_chapter):
+    import zipfile
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("kira.utils.is_colab", lambda: False)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    chapters = tmp_path / "chapters"
+    chapters.mkdir()
+    pages = tmp_path / "source"
+    pages.mkdir()
+    Image.new("RGB", (8, 12), "white").save(pages / "page.png")
+    create_cbz_archive(pages, chapters / "Chapter_01.cbz")
+    second = chapters / "Chapter_02.cbz"
+    if broken_chapter:
+        second.write_bytes(b"invalid chapter")
+    else:
+        create_cbz_archive(pages, second)
+
+    merger = VolumeMerger(manga_title="Book")
+    temp_root = scratch / "kira_temp"
+    assert not temp_root.exists()
+    args = (1, [1, 2], chapters, tmp_path / "output")
+    if broken_chapter:
+        with pytest.raises(zipfile.BadZipFile):
+            merger.merge_volume(*args, meta={}, vol_covers={})
+    else:
+        result = merger.merge_volume(*args, meta={}, vol_covers={})
+        with zipfile.ZipFile(result) as archive:
+            assert archive.namelist() == ["0001.png", "0002.png", "ComicInfo.xml"]
+
+    assert list(temp_root.iterdir()) == []

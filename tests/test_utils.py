@@ -125,3 +125,35 @@ def test_suppression_restores_streams_when_threads_exit_out_of_order():
 
     assert (sys.stdout, sys.stderr) == original
     assert all(not stream.closed for stream in original)
+
+
+def test_image_scan_ignores_hidden_parts_only_below_the_root(tmp_path):
+    manga = tmp_path / ".hidden_parent" / "manga"
+    for name in ("01.jpg", "chapter/02.png", ".secret.jpg", ".hidden_sub/01.jpg", "__MACOSX/01.jpg"):
+        path = manga / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert set(get_image_files(manga)) == {manga / "01.jpg", manga / "chapter/02.png"}
+    assert get_image_files(manga, recursive=False) == [manga / "01.jpg"]
+
+
+def test_safe_temp_directory_uses_system_temp_without_existing_scratch(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("kira.utils.is_colab", lambda: False)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "system-temp"))
+
+    work = get_safe_temp_dir("work")
+
+    assert work.parent == tmp_path / "system-temp" / "kira_temp"
+    assert work.is_dir()
+    assert not (tmp_path / "scratch").exists()
+
+
+def test_safe_temp_directory_prefers_existing_scratch(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("kira.utils.is_colab", lambda: False)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    assert get_safe_temp_dir("work").parent == scratch / "kira_temp"
