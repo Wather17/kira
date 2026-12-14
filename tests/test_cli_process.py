@@ -195,3 +195,73 @@ def test_colab_run_defaults_to_l4_and_accepts_t4_and_a100():
             res = runner.invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out", "--gpu", gpu])
         assert res.exit_code == 0, res.output
         assert mock_run.call_args.kwargs["gpu"] == gpu
+
+
+def test_process_validates_and_forwards_parallel_and_vram_options(tmp_path: Path):
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    runner = CliRunner()
+
+    for bad_args in (
+        ["--parallel-volumes", "0"],
+        ["--gpu-concurrency", "invalid"],
+        ["--vram-low-watermark", "85", "--vram-high-watermark", "80"],
+    ):
+        res = runner.invoke(cli, ["process", "-i", str(input_file), "-o", str(tmp_path / "out"), *bad_args])
+        assert res.exit_code != 0
+        assert "Traceback" not in res.output
+
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"):
+        ok = runner.invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"),
+            "--parallel-volumes", "2",
+            "--gpu-concurrency", "1",
+            "--no-adaptive-vram",
+            "--vram-high-watermark", "85",
+            "--vram-low-watermark", "55",
+        ])
+    assert ok.exit_code == 0, ok.output
+    kwargs = pipeline.call_args.kwargs
+    assert kwargs["parallel_volumes"] == 2
+    assert kwargs["gpu_concurrency"] == 1
+    assert kwargs["adaptive_vram"] is False
+    assert kwargs["vram_high_watermark"] == 85.0
+    assert kwargs["vram_low_watermark"] == 55.0
+
+
+def test_colab_run_validates_and_forwards_parallel_and_vram_options():
+    runner = CliRunner()
+
+    for bad_args in (
+        ["--parallel-volumes", "0"],
+        ["--gpu-concurrency", "nope"],
+        ["--vram-low-watermark", "80", "--vram-high-watermark", "80"],
+    ):
+        with patch("kira.colab_runner.run_pipeline_on_colab") as mock_run:
+            res = runner.invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out", *bad_args])
+        assert res.exit_code != 0
+        mock_run.assert_not_called()
+
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as mock_run:
+        res_default = runner.invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out"])
+    assert res_default.exit_code == 0, res_default.output
+    assert mock_run.call_args.kwargs["parallel_volumes"] == "auto"
+    assert mock_run.call_args.kwargs["gpu_concurrency"] == "auto"
+    assert mock_run.call_args.kwargs["adaptive_vram"] is True
+
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as mock_run:
+        ok = runner.invoke(cli, [
+            "colab-run", "-i", "Manga", "-o", "Out",
+            "--parallel-volumes", "3",
+            "--gpu-concurrency", "2",
+            "--no-adaptive-vram",
+            "--vram-high-watermark", "82",
+            "--vram-low-watermark", "58",
+        ])
+    assert ok.exit_code == 0, ok.output
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["parallel_volumes"] == 3
+    assert kwargs["gpu_concurrency"] == 2
+    assert kwargs["adaptive_vram"] is False
+    assert kwargs["vram_high_watermark"] == 82.0
+    assert kwargs["vram_low_watermark"] == 58.0

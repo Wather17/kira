@@ -80,6 +80,14 @@ flowchart TD
 
 Os workers podem ler e gravar páginas em paralelo. A inferência é serializada por instância do Real-ESRGAN, pois o modelo reutiliza buffers entre chamadas. Se capítulos diferentes repetirem nomes de página, o upscale prefixa os arquivos com sua posição para preservar a ordem na conversão.
 
+### 2.2.1. Paralelismo Híbrido de Volumes e Governador Adaptativo ([`kira/resources.py`](file:///home/henrique/projetos/kira/kira/resources.py), [`kira/pipeline.py`](file:///home/henrique/projetos/kira/kira/pipeline.py))
+- **Arquitetura em 3 estágios por volume**: cada volume em `MangaPipeline` executa (1) extração em `work_dir` isolado, (2) upscale na GPU dentro de `with resource_governor.slot():` usando um `MangaUpscaler` obtido de um pool sob demanda (`create_isolated_upscaler`) que é liberado imediatamente ao fim do upscale, e (3) cópia de `ComicInfo.xml`, criação opcional do CBZ upscaled e conversão KCC/Canvas em uma instância dedicada de `KindleConverter` (evitando corrida em `last_fallback` e colisões de nome temporário no KCC).
+- **Overlap GPU×CPU + Multi-volume GPU**:
+  - `parallel_volumes=2, gpu_concurrency=1` (padrão `auto` em T4): sobrepõe GPU e CPU sem duplicar o modelo em VRAM.
+  - `parallel_volumes>=2, gpu_concurrency=2` (padrão `auto` em L4/A100): executa múltiplos volumes na GPU com instâncias isoladas de `RealESRGANer` compartilhando pesos em disco e o mesmo `AdaptiveResourceGovernor`.
+  - A lista `results` retornada por `process_directory` e por bundles expandidos preserva estritamente a ordem natural original dos volumes, e falhas individuais são acumuladas sob trava sem abortar volumes irmãos.
+- **Governador adaptativo com histerese e OOM recovery**: `AdaptiveResourceGovernor` amostra VRAM (`torch.cuda.mem_get_info()`), RAM (`/proc/meminfo`) e disco (`shutil.disk_usage()`), reduzindo `current_limit` sob pressão (mínimo `1`, sem deadlock) e retomando gradualmente após `cooldown_seconds` abaixo dos limiares baixos. Em `CUDA OutOfMemoryError`, `MangaUpscaler` notifica `report_oom()`, limpa cache CUDA e tenta novamente reduzindo o `tile` pela metade (mínimo `128`, até 2 vezes) antes de recorrer ao fallback Lanczos.
+
 ### 2.3. Conformidade Comercial para Kindle ([`kira/metadata.py`](file:///home/henrique/projetos/kira/kira/metadata.py) e [`kira/converter.py`](file:///home/henrique/projetos/kira/kira/converter.py))
 - **`ComicInfo.xml`**: O padrão universal de metadados para quadrinhos é gerado com tags essenciais:
   - `<Manga>YesAndRightToLeft</Manga>`: Faz o Kindle abrir da direita para a esquerda.
@@ -104,7 +112,8 @@ Os workers podem ler e gravar páginas em paralelo. A inferência é serializada
 | **CLI** | [`kira/cli.py`](file:///home/henrique/projetos/kira/kira/cli.py) | Interface de linha de comando com Rich e Click |
 | **Pipeline** | [`kira/pipeline.py`](file:///home/henrique/projetos/kira/kira/pipeline.py) | Orquestrador principal de processamento em lote |
 | **Extractor** | [`kira/extractor.py`](file:///home/henrique/projetos/kira/kira/extractor.py) | Extração de `.cbz`, `.zip`, `.rar`, `.cbr` |
-| **Upscaler** | [`kira/upscaler.py`](file:///home/henrique/projetos/kira/kira/upscaler.py) | IA Real-ESRGAN com PyTorch, Tiles e FP16 |
+| **Upscaler** | [`kira/upscaler.py`](file:///home/henrique/projetos/kira/kira/upscaler.py) | IA Real-ESRGAN com PyTorch, Tiles, FP16, OOM recovery e instâncias isoladas |
+| **Resources** | [`kira/resources.py`](file:///home/henrique/projetos/kira/kira/resources.py) | Auto-detecção de perfil de GPU (T4/L4/A100) e governador adaptativo de VRAM/RAM/disco |
 | **Merger** | [`kira/merger.py`](file:///home/henrique/projetos/kira/kira/merger.py) | Agrupamento de capítulos avulsos em volumes oficiais |
 | **Providers** | [`kira/providers.py`](file:///home/henrique/projetos/kira/kira/providers.py) | Integração com Wikipédia, AniList, MangaDex e Jikan com retries |
 | **Metadata** | [`kira/metadata.py`](file:///home/henrique/projetos/kira/kira/metadata.py) | Geração de `ComicInfo.xml` e padronização de capa |
@@ -114,7 +123,7 @@ Os workers podem ler e gravar páginas em paralelo. A inferência é serializada
 
 ### Retomada de lotes (opcional)
 
-`kira process --resume` grava o manifesto versionado em `OUTPUT/.kira/resume-manifest.json`. As unidades são itens de entrada ou volumes derivados do autoagrupamento. O manifesto identifica o conteúdo de entrada e a configuração, valida os artefatos EPUB/CBZ e grava o estado `completed` somente depois da publicação e da conferência do hash. Saídas preexistentes sem registro correspondente, alteradas, parciais ou de configuração diferente nunca são sobrescritas.
+`kira process --resume` grava o manifesto versionado em `OUTPUT/.kira/resume-manifest.json`. As unidades são itens de entrada ou volumes derivados do autoagrupamento. O manifesto identifica o conteúdo de entrada e a configuração, valida os artefatos EPUB/CBZ e grava o estado `completed` somente depois da publicação e da conferência do hash. Saídas preexistentes sem registro correspondente, alteradas, parciais ou de configuração diferente nunca são sobrescritas. Em execução paralela de volumes, `ResumeManifest.locked()` serializa threads do mesmo processo via `_PROCESS_LOCKS` enquanto preserva o lock de arquivo (`O_EXCL`) entre processos distintos, segurando o lock apenas durante leitura/check inicial e publicação/commit final (nunca durante upscale/KCC).
 
 No Colab, os temporários ficam em `/content/kira_temp`. Em execução local,
 o Kira usa `scratch/kira_temp` quando já existe uma pasta `scratch` no diretório
