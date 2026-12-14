@@ -323,7 +323,7 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @cli.command(name="colab-run")
 @click.option("-i", "--input", "input_path", required=True, type=str, help="Input folder/file in Google Drive (e.g. Manga_Inputs).")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output folder in Google Drive (e.g. Kindle_Outputs).")
-@click.option("--gpu", default="T4", type=click.Choice(["T4", "L4", "A100"]), help="Google Colab GPU accelerator type.")
+@click.option("--gpu", default="L4", show_default=True, type=click.Choice(["T4", "L4", "A100"]), help="Google Colab GPU accelerator type (L4 default; pass --gpu T4 for free tier).")
 @click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Real-ESRGAN model to use.")
 @click.option("-p", "--profile", default="K11", type=click.Choice(PROFILE_CHOICES), help="Target Kindle profile.")
 

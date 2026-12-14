@@ -99,7 +99,7 @@ kira colab-run [OPÇÕES]
 | :--- | :--- | :--- | :--- |
 | `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta/Arquivo de entrada no Google Drive (ex: `Manga_Inputs`). |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de saída no Google Drive (ex: `Kindle_Outputs`). |
-| `--gpu` | `CHOICE` | `T4` | Tipo de acelerador GPU no Colab (`T4`, `L4`, `A100`). |
+| `--gpu` | `CHOICE` | `L4` | Tipo de acelerador GPU no Colab (`T4`, `L4`, `A100`). Padrão `L4` (24 GB VRAM, Colab Pro / Compute Units); use `--gpu T4` no tier gratuito. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo Real-ESRGAN a ser utilizado. |
 | `-p, --profile` | `CHOICE` | `K11` | Perfil do Kindle. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato de saída. |
@@ -119,6 +119,9 @@ kira colab-run [OPÇÕES]
 
 ### Exemplos de Uso
 ```bash
+# Rodar na nuvem do Google Colab usando o padrão L4 (24 GB VRAM, Colab Pro / Compute Units)
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs"
+
 # Rodar na nuvem do Google Colab usando GPU T4 gratuita
 kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 
