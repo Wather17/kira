@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import shutil
 import os
+import threading
 import time
 import zipfile
 
@@ -479,3 +480,152 @@ def test_concurrent_execution_preserves_the_first_completed_checkpoint(tmp_path,
     assert reloaded.get_item(unit_id) == checkpoint
     assert reloaded.can_skip(label, fingerprint, "initial-config")
     assert Path(result["output"]).read_bytes() == published
+
+
+def test_remote_confirmation_is_required_before_success_and_retried_without_reprocessing(tmp_path):
+    source = _make_input(tmp_path, "Remote")
+    output = tmp_path / "drive-output"
+    pipeline, calls = _pipeline()
+
+    class Verifier:
+        def __init__(self):
+            self.attempts = 0
+
+        def confirm_unit(self, output_dir, item_id, record, *, require_completed=False):
+            assert not (Path(output_dir) / ".kira" / "resume.lock").exists()
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("simulated remote timeout")
+            if require_completed:
+                assert record["status"] == "completed"
+                remote_snapshot = json.loads(
+                    (Path(output_dir) / ".kira" / "resume-manifest.json").read_text()
+                )
+                assert remote_snapshot["items"][item_id]["status"] == "completed"
+            return [{"id": "drive-file-id", "path": "Remote.cbz", "sha256": "synthetic"}]
+
+    verifier = Verifier()
+    pipeline.remote_verifier = verifier
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        pipeline.process_item(source, output, resume=True)
+
+    first_manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    item_id = next(iter(first_manifest["items"]))
+    assert first_manifest["items"][item_id]["status"] == "remote_pending"
+    assert "remote_confirmation" not in first_manifest["items"][item_id]
+    assert calls["upscale"] == 1
+
+    result = pipeline.process_item(source, output, resume=True)
+
+    final_manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    record = final_manifest["items"][item_id]
+    assert result["resume_state"] == "skipped"
+    assert calls["upscale"] == 1
+    assert verifier.attempts == 4
+    assert record["status"] == "completed"
+    assert record["remote_confirmation"][0]["id"] == "drive-file-id"
+    assert "remote_error" not in record
+
+
+def test_remote_completed_checkpoint_lag_fails_but_retry_skips_conversion(tmp_path):
+    source = _make_input(tmp_path, "RemoteLag")
+    output = tmp_path / "drive-output"
+    pipeline, calls = _pipeline()
+
+    class Verifier:
+        def __init__(self):
+            self.completed_reads = 0
+
+        def confirm_unit(self, output_dir, item_id, record, *, require_completed=False):
+            assert not (Path(output_dir) / ".kira" / "resume.lock").exists()
+            if require_completed:
+                self.completed_reads += 1
+                if self.completed_reads == 1:
+                    raise RuntimeError("remote manifest still exposes remote_pending")
+                assert record["status"] == "completed"
+            return [{"id": "drive-file-id", "path": "RemoteLag.cbz", "sha256": "synthetic"}]
+
+    verifier = Verifier()
+    pipeline.remote_verifier = verifier
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        pipeline.process_item(source, output, resume=True)
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    item_id = next(iter(manifest["items"]))
+    assert manifest["items"][item_id]["status"] == "completed"
+    assert manifest["items"][item_id]["remote_error"]
+    assert calls["upscale"] == 1
+    result = pipeline.process_item(source, output, resume=True)
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    assert result["resume_state"] == "skipped"
+    assert manifest["items"][item_id]["status"] == "completed"
+    assert "remote_error" not in manifest["items"][item_id]
+    assert verifier.completed_reads == 2
+    assert calls["upscale"] == 1
+
+
+def test_two_parallel_conversions_can_confirm_remote_checkpoints_concurrently(tmp_path):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    source_a = tmp_path / "source-a"
+    source_b = tmp_path / "source-b"
+    source_a.mkdir()
+    source_b.mkdir()
+    shutil.copy2(_make_input(source_a, "VolumeA"), inputs / "VolumeA.cbz")
+    shutil.copy2(_make_input(source_b, "VolumeB"), inputs / "VolumeB.cbz")
+    output = tmp_path / "out"
+    pipeline, calls = _pipeline()
+    pipeline.effective_parallel_volumes = 2
+    barrier = threading.Barrier(2)
+
+    class ConcurrentVerifier:
+        def confirm_unit(self, output_dir, item_id, record, *, require_completed=False):
+            assert not (Path(output_dir) / ".kira" / "resume.lock").exists()
+            if require_completed:
+                assert record["status"] == "completed"
+                barrier.wait(timeout=5)
+            return [{"id": f"drive-{item_id}", "path": "artifact", "sha256": "synthetic"}]
+
+    pipeline.remote_verifier = ConcurrentVerifier()
+    results = pipeline.process_directory(inputs, output, resume=True)
+
+    assert len(results) == 2
+    assert calls["upscale"] == 2
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    assert all(record["status"] == "completed" for record in manifest["items"].values())
+
+
+def test_interruption_after_local_completed_reconciles_without_reconversion(tmp_path):
+    source = _make_input(tmp_path, "InterruptedCheckpoint")
+    output = tmp_path / "out"
+    pipeline, calls = _pipeline()
+
+    class Verifier:
+        def __init__(self):
+            self.final_reads = 0
+
+        def confirm_unit(self, output_dir, item_id, record, *, require_completed=False):
+            if require_completed:
+                self.final_reads += 1
+                assert record["status"] == "completed"
+            return [{"id": "remote-object", "path": "artifact", "sha256": "synthetic"}]
+
+    verifier = Verifier()
+    pipeline.remote_verifier = verifier
+
+    def interrupt(stage):
+        if stage == "after_local_completed":
+            raise RuntimeError("simulated runtime loss")
+
+    pipeline._resume_interrupt_hook = interrupt
+    with pytest.raises(RuntimeError, match="simulated runtime loss"):
+        pipeline.process_item(source, output, resume=True)
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    item_id = next(iter(manifest["items"]))
+    assert manifest["items"][item_id]["status"] == "completed"
+    assert calls["upscale"] == 1
+
+    pipeline._resume_interrupt_hook = None
+    result = pipeline.process_item(source, output, resume=True)
+    assert result["resume_state"] == "skipped"
+    assert verifier.final_reads == 1
+    assert calls["upscale"] == 1

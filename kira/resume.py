@@ -316,10 +316,14 @@ class ResumeManifest:
 
     def _reuse_checkpoint(
         self, item_id: str, label: str, source_fingerprint: dict, config_fingerprint: str,
+        *, allow_remote_pending: bool = False,
     ) -> Optional[dict]:
         """Resolve existing publication state while the manifest lock is held."""
         old = self.get_item(item_id)
-        if old and old.get("status") in {"completed", "completed_fallback"}:
+        reusable_statuses = {"completed", "completed_fallback"}
+        if allow_remote_pending:
+            reusable_statuses.add("remote_pending")
+        if old and old.get("status") in reusable_statuses:
             if old.get("input") == source_fingerprint and old.get("config") == config_fingerprint:
                 existing_artifacts = [
                     Path(artifact["path"])
@@ -360,7 +364,10 @@ class ResumeManifest:
                         current = validate_artifact(Path(item["path"]), item.get("pages"))
                         if current["sha256"] != item["sha256"]:
                             raise ResumeError("published artifact differs")
-                    old["status"] = "completed_fallback" if old.get("fallback") else "completed"
+                    old["status"] = (
+                        "remote_pending" if allow_remote_pending
+                        else ("completed_fallback" if old.get("fallback") else "completed")
+                    )
                     old["updated"] = datetime.now(timezone.utc).isoformat()
                     self.save_item(item_id, old)
                     result = old["result"].copy()
@@ -390,10 +397,12 @@ class ResumeManifest:
         process: Callable[[Path], dict],
         config_snapshot: Optional[dict] = None,
         interrupt_hook: Optional[Callable[[str], None]] = None,
+        require_remote_confirmation: bool = False,
     ) -> dict:
         """Run one item through staging, validation and no-clobber publication."""
         with self.locked():
-            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint,
+                                            allow_remote_pending=require_remote_confirmation)
             if reused is not None:
                 return reused
 
@@ -472,7 +481,8 @@ class ResumeManifest:
 
         with self.locked():
             # Another execution may have published this unit while conversion ran.
-            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint,
+                                            allow_remote_pending=require_remote_confirmation)
             if reused is not None:
                 return reused
 
@@ -512,12 +522,15 @@ class ResumeManifest:
             if interrupt_hook:
                 interrupt_hook("after_publication")
 
-            record["status"] = "completed_fallback" if is_fallback else "completed"
+            record["status"] = (
+                "remote_pending" if require_remote_confirmation
+                else ("completed_fallback" if is_fallback else "completed")
+            )
             record["updated"] = datetime.now(timezone.utc).isoformat()
             self.save_item(item_id, record)
             final = record["result"].copy()
             final["status"] = "fallback" if is_fallback else "ok"
             final["resume_state"] = "processed"
-            if interrupt_hook:
+            if interrupt_hook and not require_remote_confirmation:
                 interrupt_hook("after_completed")
             return final
