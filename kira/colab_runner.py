@@ -34,6 +34,7 @@ def _build_remote_script_code(
     canvas_left: float = DEFAULT_CANVAS.left_margin_pct,
     canvas_right: float = DEFAULT_CANVAS.right_margin_pct,
     resume: bool = False,
+    zip_batch: bool = False,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
     return f"""
@@ -86,6 +87,7 @@ canvas_bottom = {json.dumps(canvas_bottom)}
 canvas_left = {json.dumps(canvas_left)}
 canvas_right = {json.dumps(canvas_right)}
 resume = {resume!r}
+zip_batch = {zip_batch!r}
 
 input_resolved = resolve_remote_path(input_path)
 output_resolved = resolve_remote_path(output_dir)
@@ -116,6 +118,8 @@ try:
         ])
     if resume:
         command.append('--resume')
+    if zip_batch:
+        command.append('--zip-batch')
     res = subprocess.run(
         command,
         text=True,
@@ -147,6 +151,7 @@ def run_pipeline_on_colab(
     canvas_right: float = DEFAULT_CANVAS.right_margin_pct,
     auto_stop: bool = True,
     resume: bool = False,
+    zip_batch: bool = False,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
@@ -192,6 +197,7 @@ def run_pipeline_on_colab(
             canvas_left=canvas_left,
             canvas_right=canvas_right,
             resume=resume,
+            zip_batch=zip_batch,
         )
 
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:

@@ -6,6 +6,7 @@ import time
 import hashlib
 import importlib.metadata
 import json
+import zipfile
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Union
@@ -351,10 +352,12 @@ class MangaPipeline:
         input_dir: Union[str, Path],
         output_dir: Union[str, Path],
         resume: bool = False,
+        zip_batch: bool = False,
     ) -> List[Dict[str, Union[str, Path, int, float]]]:
         """
         Process all manga archives or image folders inside an input directory.
         """
+        resume = resume or zip_batch
         in_path = resolve_google_drive_path(str(input_dir))
         out_path = resolve_google_drive_path(str(output_dir))
         out_path.mkdir(parents=True, exist_ok=True)
@@ -468,5 +471,174 @@ class MangaPipeline:
                 except Exception as e:
                     print(f"[Kira Pipeline Error] Failed to process '{item.name}': {e}")
                     self.last_failures.append({"item": str(item), "error": str(e)})
+            if zip_batch and not self.last_failures:
+                results.append(self.create_batch_zip(out_path))
 
         return results
+
+    @staticmethod
+    def _validate_batch_zip(path: Path, expected_members: Optional[List[str]] = None) -> List[str]:
+        from kira.resume import ResumeError
+
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ResumeError(f"Batch ZIP is missing or empty: {path}")
+        try:
+            with zipfile.ZipFile(path) as archive:
+                bad_member = archive.testzip()
+                if bad_member:
+                    raise ResumeError(f"Batch ZIP has a corrupt member {bad_member!r}: {path}")
+                members = [name for name in archive.namelist() if not name.endswith("/")]
+                if not members:
+                    raise ResumeError(f"Batch ZIP contains no books: {path}")
+                if any(Path(name).name != name or name in {"", ".", ".."} or "/" in name or "\\" in name for name in members):
+                    raise ResumeError(f"Batch ZIP contains an unsafe member name: {path}")
+                if len(set(members)) != len(members):
+                    raise ResumeError(f"Batch ZIP contains duplicate member names: {path}")
+                if expected_members is not None and members != expected_members:
+                    raise ResumeError(f"Batch ZIP members do not match the current batch: {path}")
+                return members
+        except zipfile.BadZipFile as exc:
+            raise ResumeError(f"Batch ZIP is invalid: {path}: {exc}") from exc
+
+    def create_batch_zip(self, output_dir: Union[str, Path]) -> Dict[str, Union[str, Path, int, float]]:
+        """Package only verified final artifacts from a fully completed batch."""
+        from datetime import datetime, timezone
+        from kira.resume import ResumeError, ResumeManifest, _sha256_file, validate_artifact
+
+        started = time.time()
+        out_dir = resolve_google_drive_path(str(output_dir))
+        store = ResumeManifest(out_dir)
+        with store.locked():
+            batch = store.data.get("batch")
+            if not isinstance(batch, dict) or not batch.get("id"):
+                raise ResumeError("No resumable batch plan exists; run with --resume or --zip-batch")
+            units = batch.get("units")
+            if not isinstance(units, list) or not units:
+                raise ResumeError("Current batch has no planned volume artifacts")
+
+            artifacts = []
+            for unit in units:
+                item_id = unit.get("id")
+                record = store.data["items"].get(item_id)
+                if record and record.get("status") == "completed_fallback":
+                    raise ResumeError(f"Batch contains a fallback artifact; requested-format book is unavailable: {unit.get('label', item_id)}")
+                if not record or record.get("status") != "completed":
+                    raise ResumeError(f"Batch is incomplete or contains an incompatible fallback: {unit.get('label', item_id)}")
+                if record.get("fallback") or record.get("effective_format") != record.get("requested_format"):
+                    raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
+                primary = [artifact for artifact in record.get("artifacts", []) if artifact.get("kind") == "primary"]
+                if len(primary) != 1:
+                    raise ResumeError(f"Batch item has no unique primary artifact: {unit.get('label', item_id)}")
+                artifact = primary[0]
+                path = Path(artifact["path"])
+                actual = validate_artifact(path, artifact.get("pages"))
+                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                    raise ResumeError(f"Batch artifact changed after completion; preserving it: {path}")
+                member = path.name
+                if Path(member).name != member or member in {"", ".", ".."} or "/" in member or "\\" in member:
+                    raise ResumeError(f"Unsafe batch artifact name: {member!r}")
+                artifacts.append({**artifact, "member": member, "unit_id": item_id})
+
+            members = [artifact["member"] for artifact in artifacts]
+            if len(set(members)) != len(members):
+                raise ResumeError("Batch contains duplicate book filenames; ZIP was not created")
+
+            batch_id = batch["id"]
+            title = Path(batch.get("input_root") or "Kira").name or "Kira"
+            archive_path = out_dir / f"{title}_batch_{batch_id[:12]}.zip"
+            previous = batch.get("archive") or {}
+            if previous.get("batch_id") == batch_id:
+                if previous.get("status") == "completed" and Path(previous.get("path", "")).exists():
+                    try:
+                        valid_members = self._validate_batch_zip(archive_path, members)
+                        if _sha256_file(archive_path) != previous.get("sha256"):
+                            raise RuntimeError("archive hash mismatch")
+                        return {
+                            "title": archive_path.stem,
+                            "pages": sum(int(item.get("pages") or 0) for item in artifacts),
+                            "time_seconds": round(time.time() - started, 2),
+                            "size_mb": round(archive_path.stat().st_size / (1024 * 1024), 2),
+                            "output": str(archive_path),
+                            "status": "ok",
+                            "resume_state": "skipped",
+                        }
+                    except (RuntimeError, OSError) as exc:
+                        raise ResumeError(f"Existing batch ZIP is invalid or changed; preserving it: {exc}") from exc
+                if previous.get("status") == "publishing" and archive_path.exists():
+                    try:
+                        self._validate_batch_zip(archive_path, members)
+                        if _sha256_file(archive_path) != previous.get("sha256"):
+                            raise RuntimeError("archive hash mismatch")
+                        previous["status"] = "completed"
+                        previous["updated"] = datetime.now(timezone.utc).isoformat()
+                        store.save_batch_archive(previous)
+                        return {
+                            "title": archive_path.stem,
+                            "pages": sum(int(item.get("pages") or 0) for item in artifacts),
+                            "time_seconds": round(time.time() - started, 2),
+                            "size_mb": round(archive_path.stat().st_size / (1024 * 1024), 2),
+                            "output": str(archive_path),
+                            "status": "ok",
+                            "resume_state": "resumed",
+                        }
+                    except (RuntimeError, OSError) as exc:
+                        raise ResumeError(f"Interrupted batch ZIP publication is ambiguous; preserving it: {exc}") from exc
+            if archive_path.exists():
+                raise ResumeError(f"Batch ZIP already exists without a matching verified manifest; preserving it: {archive_path}")
+
+            stage_parent = store.state_dir / "staging"
+            stage_parent.mkdir(parents=True, exist_ok=True)
+            for stale in stage_parent.glob(f"batchzip-{batch_id[:12]}-*"):
+                shutil.rmtree(stale, ignore_errors=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix=f"batchzip-{batch_id[:12]}-", dir=str(stage_parent)))
+            staged_zip = stage_dir / archive_path.name
+            try:
+                with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for artifact in artifacts:
+                        archive.write(artifact["path"], arcname=artifact["member"])
+                self._validate_batch_zip(staged_zip, members)
+                archive_record = {
+                    "batch_id": batch_id,
+                    "status": "publishing",
+                    "path": str(archive_path),
+                    "size": staged_zip.stat().st_size,
+                    "sha256": _sha256_file(staged_zip),
+                    "members": [
+                        {"unit_id": item["unit_id"], "path": item["path"], "member": item["member"], "sha256": item["sha256"]}
+                        for item in artifacts
+                    ],
+                    "updated": datetime.now(timezone.utc).isoformat(),
+                }
+                batch["archive"] = archive_record
+                store.data["batch"] = batch
+                store._write()
+                if self._resume_interrupt_hook:
+                    self._resume_interrupt_hook("zip_after_staging")
+                archive_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with staged_zip.open("rb") as source, archive_path.open("xb") as target:
+                        shutil.copyfileobj(source, target, length=1024 * 1024)
+                        target.flush()
+                        os.fsync(target.fileno())
+                except FileExistsError as exc:
+                    raise ResumeError(f"Batch ZIP appeared concurrently; preserving it: {archive_path}") from exc
+                self._validate_batch_zip(archive_path, members)
+                if _sha256_file(archive_path) != archive_record["sha256"]:
+                    raise ResumeError(f"Published batch ZIP failed verification; preserving it: {archive_path}")
+                if self._resume_interrupt_hook:
+                    self._resume_interrupt_hook("zip_after_publication")
+                archive_record["status"] = "completed"
+                archive_record["updated"] = datetime.now(timezone.utc).isoformat()
+                store.save_batch_archive(archive_record)
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+            return {
+                "title": archive_path.stem,
+                "pages": sum(int(item.get("pages") or 0) for item in artifacts),
+                "time_seconds": round(time.time() - started, 2),
+                "size_mb": round(archive_path.stat().st_size / (1024 * 1024), 2),
+                "output": str(archive_path),
+                "status": "ok",
+                "resume_state": "processed",
+            }

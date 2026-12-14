@@ -89,3 +89,34 @@ def test_process_resume_conflict_is_a_click_error(tmp_path: Path):
     assert result.exit_code != 0
     assert "existing output conflict" in result.output
     assert "Traceback" not in result.output
+
+
+def test_process_zip_batch_implies_resume_and_publishes_archive_after_item(tmp_path: Path):
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"):
+        pipeline.return_value.process_item.return_value = {"title": "manga"}
+        pipeline.return_value.create_batch_zip.return_value = {"title": "batch"}
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"), "--zip-batch",
+        ])
+
+    assert result.exit_code == 0, result.output
+    assert pipeline.return_value.process_item.call_args.kwargs["resume"] is True
+    pipeline.return_value.create_batch_zip.assert_called_once_with(tmp_path / "out")
+
+
+def test_process_directory_passes_zip_batch_to_pipeline(tmp_path: Path):
+    input_dir = tmp_path / "inputs"
+    input_dir.mkdir()
+    fake_pipeline = MagicMock()
+    fake_pipeline.process_directory.return_value = []
+    fake_pipeline.last_failures = []
+
+    with patch("kira.cli.MangaPipeline", return_value=fake_pipeline), patch("kira.cli._print_summary"):
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(input_dir), "-o", str(tmp_path / "out"), "--zip-batch",
+        ])
+
+    assert result.exit_code == 0, result.output
+    assert fake_pipeline.process_directory.call_args.kwargs == {"resume": False, "zip_batch": True}

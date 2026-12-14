@@ -48,6 +48,7 @@ kira process [OPÇÕES]
 | `--keep-extracted` | `FLAG` | `False` | Manter a pasta de imagens descompactadas após o término. |
 | `--keep-cbz / --no-keep-cbz`| `FLAG` | `--keep-cbz` | Salvar uma cópia das imagens ampliadas em `.cbz` na pasta de saída. |
 | `--resume / --no-resume` | `FLAG` | `--no-resume` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
 
 ### Exemplos de Uso
 ```bash
@@ -59,6 +60,9 @@ kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" -p KS -m RealESRGAN_x4plu
 
 # Persistir progresso para retomar um lote na próxima sessão/runtime
 kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --resume
+
+# Criar ZIP final apenas depois que todos os livros do lote estiverem válidos
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --zip-batch
 
 # Usar o canvas automático do K11
 kira process -i "./manga.cbz" -o "./kindle" -p K11 -f EPUB
@@ -96,6 +100,7 @@ kira colab-run [OPÇÕES]
 | `--session-name` | `TEXT` | `kira-gpu-worker` | Nome da sessão no Colab CLI. |
 | `--auto-stop / --no-stop` | `FLAG` | `--auto-stop` | Liberar a VM e parar a GPU imediatamente ao finalizar o lote. |
 | `--resume / --no-resume` | `FLAG` | `--no-resume` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
 
 ### Exemplos de Uso
 ```bash
@@ -104,6 +109,9 @@ kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 
 # Rodar em GPU A100 de alta performance
 kira colab-run -i "Manga_Inputs/Vinland_Saga" -o "Kindle_Outputs" --gpu A100 -p KS
+
+# Retomar volumes pelo manifesto no Drive e empacotar os livros separados
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --zip-batch
 ```
 
 ---
