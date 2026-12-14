@@ -1,0 +1,57 @@
+{
+  "title": "Highschool of the Dead",
+  "aliases": [
+    "Highschool of the Dead",
+    "Gakuen Mokushiroku: HIGHSCHOOL OF THE DEAD",
+    "学園黙示録 HIGHSCHOOL OF THE DEAD",
+    "HOTD",
+    "Apocalipsis en el Instituto"
+  ],
+  "source": "MangaDex (https://mangadex.org, al:30669, 7 volumes, chapters 1-30)",
+  "volumes": {
+    "1": [
+      1,
+      2,
+      3
+    ],
+    "2": [
+      4,
+      5,
+      6,
+      7
+    ],
+    "3": [
+      8,
+      9,
+      10,
+      11,
+      12
+    ],
+    "4": [
+      13,
+      14,
+      15,
+      16,
+      17
+    ],
+    "5": [
+      18,
+      19,
+      20,
+      21,
+      22
+    ],
+    "6": [
+      23,
+      24,
+      25
+    ],
+    "7": [
+      26,
+      27,
+      28,
+      29,
+      30
+    ]
+  }
+}

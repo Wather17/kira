@@ -1,0 +1,39 @@
+{
+  "title": "What a Wonderful World!",
+  "aliases": [
+    "What a Wonderful World!",
+    "Subarashii Sekai",
+    "素晴らしい世界",
+    "Subarashi Sekai",
+    "WaWW",
+    "Un monde formidable",
+    "Un mundo maravilloso"
+  ],
+  "source": "MangaDex (https://mangadex.org, al:33614, 2 volumes, chapters 1-20)",
+  "volumes": {
+    "1": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "2": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ]
+  }
+}
