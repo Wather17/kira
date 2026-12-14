@@ -50,6 +50,11 @@ O bootstrap também instala `jedi`, exigido pelo IPython preinstalado no Colab, 
 
 Na célula de configuração, `Cropping_Mode` usa `0` para preservar a página, `1` para remover margens e `2` para remover margens e numeração. Os formatos interativos são `EPUB`, `CBZ` e `KFX`; `AZW3` e `MOBI` são aliases legados da CLI e são convertidos para `EPUB`.
 
+Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **Configurações de Volumes (Auto-Merge)** oferece:
+- `Auto_Merge_Mode`: `official` (padrão; usa `Volume_Mapping_File`, catálogo local, Wikipédia e MangaDex, falhando explicitamente caso 0 volumes sejam gerados sem fallback), `chunks` (blocos fixos de `Chapters_Per_Volume`, recomendado para obras grandes sem divisão oficial pelo limite de 200 MB do Send to Kindle), `off_chapters` (1 livro por capítulo) e `off_single` (concatena todos os capítulos em 1 livro único).
+- `Chapters_Per_Volume`, `Allow_Estimated_Fallback` e `Volume_Mapping_File`: permitem controlar blocos fixos, estimativa por metadados ou arquivo JSON/YAML no Drive.
+- Se qualquer item falhar (inclusive falha de auto-merge com 0 volumes), a célula interrompe com `RuntimeError` listando os erros em vez de reportar sucesso.
+
 ---
 
 ## Modo 3: Servidor MCP do Google Colab no Antigravity IDE

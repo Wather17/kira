@@ -33,6 +33,10 @@ def _build_remote_script_code(
     canvas_bottom: float = DEFAULT_CANVAS.bottom_margin_pct,
     canvas_left: float = DEFAULT_CANVAS.left_margin_pct,
     canvas_right: float = DEFAULT_CANVAS.right_margin_pct,
+    auto_merge_mode: str = "official",
+    volume_mapping: Optional[str] = None,
+    chapters_per_volume: int = 0,
+    allow_estimated_fallback: bool = False,
     resume: bool = False,
     zip_batch: bool = False,
 ) -> str:
@@ -86,6 +90,10 @@ canvas_top = {json.dumps(canvas_top)}
 canvas_bottom = {json.dumps(canvas_bottom)}
 canvas_left = {json.dumps(canvas_left)}
 canvas_right = {json.dumps(canvas_right)}
+auto_merge_mode = {auto_merge_mode!r}
+volume_mapping = {volume_mapping!r}
+chapters_per_volume = {chapters_per_volume!r}
+allow_estimated_fallback = {allow_estimated_fallback!r}
 resume = {resume!r}
 zip_batch = {zip_batch!r}
 
@@ -106,7 +114,13 @@ try:
         '--workers', str(workers),
         '--cropping', str(cropping),
         '--preserve-margin', str(preserve_margin),
+        '--auto-merge-mode', str(auto_merge_mode),
+        '--chapters-per-volume', str(chapters_per_volume),
     ]
+    if volume_mapping:
+        command.extend(['--volume-mapping', str(resolve_remote_path(volume_mapping))])
+    if allow_estimated_fallback:
+        command.append('--allow-estimated-fallback')
     if canvas_enabled is not None:
         command.append('--canvas' if canvas_enabled else '--no-canvas')
     if canvas_enabled is not False:
@@ -150,6 +164,10 @@ def run_pipeline_on_colab(
     canvas_left: float = DEFAULT_CANVAS.left_margin_pct,
     canvas_right: float = DEFAULT_CANVAS.right_margin_pct,
     auto_stop: bool = True,
+    auto_merge_mode: str = "official",
+    volume_mapping: Optional[str] = None,
+    chapters_per_volume: int = 0,
+    allow_estimated_fallback: bool = False,
     resume: bool = False,
     zip_batch: bool = False,
 ) -> bool:
@@ -196,6 +214,10 @@ def run_pipeline_on_colab(
             canvas_bottom=canvas_bottom,
             canvas_left=canvas_left,
             canvas_right=canvas_right,
+            auto_merge_mode=auto_merge_mode,
+            volume_mapping=volume_mapping,
+            chapters_per_volume=chapters_per_volume,
+            allow_estimated_fallback=allow_estimated_fallback,
             resume=resume,
             zip_batch=zip_batch,
         )

@@ -9,7 +9,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
-from kira.pipeline import MangaPipeline
+from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES
 from kira.converter import KINDLE_PROFILES, PROFILE_ALIASES, KindleConverter
 from kira.upscaler import MODEL_URLS, MangaUpscaler
 from kira.utils import is_colab, resolve_google_drive_path
@@ -54,6 +54,10 @@ def cli():
 @click.option("--device", default=None, type=str, help="Device to run upscaling on (cuda, cpu, mps).")
 @click.option("--max-dim", default=2400, type=int, help="Maximum image dimension limit (pixels).")
 @click.option("--keep-cbz/--no-cbz", default=True, help="Save upscaled CBZ archive alongside Kindle file.")
+@click.option("--auto-merge-mode", default="official", show_default=True, type=click.Choice(list(VALID_AUTO_MERGE_MODES)), help="Chapter-to-volume grouping mode: official, chunks, off_chapters, or off_single.")
+@click.option("--volume-mapping", default=None, type=str, help="Path to custom JSON/YAML chapter-to-volume mapping file.")
+@click.option("--chapters-per-volume", default=0, show_default=True, type=int, help="Chapters per volume for chunks mode (or fallback in official mode).")
+@click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
@@ -77,6 +81,10 @@ def process(
     device: str,
     max_dim: int,
     keep_cbz: bool,
+    auto_merge_mode: str,
+    volume_mapping: Optional[str],
+    chapters_per_volume: int,
+    allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
     workers: int,
@@ -87,6 +95,11 @@ def process(
 
     inp = resolve_google_drive_path(input_path)
     out = resolve_google_drive_path(output_dir)
+
+    if chapters_per_volume < 0:
+        raise click.ClickException("--chapters-per-volume must be >= 0.")
+    if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
+        raise click.ClickException("--chapters-per-volume must be > 0 when --auto-merge-mode chunks is selected.")
 
     try:
         canvas = CanvasConfig(
@@ -103,32 +116,40 @@ def process(
     if canvas_enabled and output_format.upper() not in {"EPUB", "AZW3", "MOBI"}:
         raise click.ClickException("--canvas currently requires --format EPUB")
 
-    pipeline = MangaPipeline(
-        model_name=model,
-        tile=tile,
-        device=device,
-        grayscale=grayscale,
-        max_dimension=max_dim,
-        kindle_profile=profile,
-        output_format=output_format,
-        gamma=gamma,
-        cropping=cropping,
-        preserve_margin=preserve_margin,
-        canvas=canvas,
-        keep_upscaled_cbz=keep_cbz,
-        verbose=verbose,
-        workers=workers
-    )
+    try:
+        pipeline = MangaPipeline(
+            model_name=model,
+            tile=tile,
+            device=device,
+            grayscale=grayscale,
+            max_dimension=max_dim,
+            kindle_profile=profile,
+            output_format=output_format,
+            gamma=gamma,
+            cropping=cropping,
+            preserve_margin=preserve_margin,
+            canvas=canvas,
+            auto_merge_mode=auto_merge_mode,
+            volume_mapping=volume_mapping,
+            chapters_per_volume=chapters_per_volume,
+            allow_estimated_fallback=allow_estimated_fallback,
+            keep_upscaled_cbz=keep_cbz,
+            verbose=verbose,
+            workers=workers
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     if inp.is_file():
         try:
             stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
         except Exception as exc:
             from kira.resume import ResumeError
-            if isinstance(exc, ResumeError):
+            if isinstance(exc, (ResumeError, RuntimeError)):
                 raise click.ClickException(str(exc)) from exc
             raise
-        summary = [stats]
+        item_results = getattr(pipeline, "_last_item_results", None)
+        summary = list(item_results) if isinstance(item_results, list) and item_results else [stats]
         if zip_batch:
             summary.append(_create_batch_zip(pipeline, out))
         _print_summary(summary)
@@ -141,10 +162,11 @@ def process(
                 stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
             except Exception as exc:
                 from kira.resume import ResumeError
-                if isinstance(exc, ResumeError):
+                if isinstance(exc, (ResumeError, RuntimeError)):
                     raise click.ClickException(str(exc)) from exc
                 raise
-            summary = [stats]
+            item_results = getattr(pipeline, "_last_item_results", None)
+            summary = list(item_results) if isinstance(item_results, list) and item_results else [stats]
             if zip_batch:
                 summary.append(_create_batch_zip(pipeline, out))
             _print_summary(summary)
@@ -317,6 +339,10 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads (default: 2 for Colab GPU).")
 @click.option("--session-name", default="kira-remote", type=str, help="Colab session name.")
 @click.option("--auto-stop/--no-stop", default=True, help="Automatically release GPU session after processing finishes.")
+@click.option("--auto-merge-mode", default="official", show_default=True, type=click.Choice(list(VALID_AUTO_MERGE_MODES)), help="Chapter-to-volume grouping mode: official, chunks, off_chapters, or off_single.")
+@click.option("--volume-mapping", default=None, type=str, help="Path in Google Drive/remote to custom JSON/YAML chapter-to-volume mapping file.")
+@click.option("--chapters-per-volume", default=0, show_default=True, type=int, help="Chapters per volume for chunks mode (or fallback in official mode).")
+@click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 def colab_run(
@@ -337,11 +363,19 @@ def colab_run(
     workers: int,
     session_name: str,
     auto_stop: bool,
+    auto_merge_mode: str,
+    volume_mapping: Optional[str],
+    chapters_per_volume: int,
+    allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
 ):
     """Provision a remote Google Colab GPU instance and run the pipeline headlessly."""
     from kira.colab_runner import run_pipeline_on_colab
+    if chapters_per_volume < 0:
+        raise click.ClickException("--chapters-per-volume must be >= 0.")
+    if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
+        raise click.ClickException("--chapters-per-volume must be > 0 when --auto-merge-mode chunks is selected.")
     try:
         CanvasConfig(
             enabled=canvas_enabled,
@@ -374,6 +408,10 @@ def colab_run(
         canvas_right=canvas_right,
         session_name=session_name,
         auto_stop=auto_stop,
+        auto_merge_mode=auto_merge_mode,
+        volume_mapping=volume_mapping,
+        chapters_per_volume=chapters_per_volume,
+        allow_estimated_fallback=allow_estimated_fallback,
         resume=resume,
         zip_batch=zip_batch,
     )

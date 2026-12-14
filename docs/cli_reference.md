@@ -47,6 +47,10 @@ kira process [OPÇÕES]
 | `--canvas-left` / `--canvas-right` | `FLOAT` | `3.0` / `3.0` | Margens de segurança laterais do canvas, em percentual. |
 | `--keep-extracted` | `FLAG` | `False` | Manter a pasta de imagens descompactadas após o término. |
 | `--keep-cbz / --no-keep-cbz`| `FLAG` | `--keep-cbz` | Salvar uma cópia das imagens ampliadas em `.cbz` na pasta de saída. |
+| `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles (`official` falha explicitamente se gerar 0 volumes sem fallback). |
+| `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
+| `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
+| `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
 | `--resume / --no-resume` | `FLAG` | `--no-resume` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
 
@@ -66,6 +70,13 @@ kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --zip-batch
 
 # Usar o canvas automático do K11
 kira process -i "./manga.cbz" -o "./kindle" -p K11 -f EPUB
+
+# Agrupar pacote de capítulos em blocos fixos de 10 capítulos por volume
+kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode chunks --chapters-per-volume 10
+
+# Processar capítulos individualmente ou concatenados em um livro único sem auto-merge
+kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_chapters
+kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_single
 ```
 
 Em HQ, o EPUB guarda imagens de `1608×2172` pixels e declara `1072×1448`
@@ -99,6 +110,10 @@ kira colab-run [OPÇÕES]
 | `--canvas-left/right` | `FLOAT` | `3.0` / `3.0` | Margens laterais do canvas, em percentual. |
 | `--session-name` | `TEXT` | `kira-gpu-worker` | Nome da sessão no Colab CLI. |
 | `--auto-stop / --no-stop` | `FLAG` | `--auto-stop` | Liberar a VM e parar a GPU imediatamente ao finalizar o lote. |
+| `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles na execução remota. |
+| `--volume-mapping` | `TEXT` | `None` | Caminho no Google Drive para JSON/YAML customizado de volumes. |
+| `--chapters-per-volume` | `INT` | `0` | Capítulos por volume em `chunks` (ou fallback em `official`). |
+| `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
 | `--resume / --no-resume` | `FLAG` | `--no-resume` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
 

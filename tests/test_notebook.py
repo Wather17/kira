@@ -53,6 +53,10 @@ def test_notebook_has_one_canonical_pipeline_configuration():
         "Keep_Upscaled_CBZ",
         "Resume_Progress",
         "Create_Batch_Zip",
+        "Auto_Merge_Mode",
+        "Chapters_Per_Volume",
+        "Allow_Estimated_Fallback",
+        "Volume_Mapping_File",
     ):
         assert parameter in source
 
@@ -74,6 +78,12 @@ def test_notebook_configuration_matches_cli_choices():
     assert "AZW3" in source and "MOBI" in source
     assert "resume=Resume_Progress" in source
     assert "zip_batch=Create_Batch_Zip" in source
+    assert 'Auto_Merge_Mode = "official" #@param ["official", "chunks", "off_chapters", "off_single"]' in source
+    assert "auto_merge_mode=Auto_Merge_Mode" in source
+    assert "chapters_per_volume=Chapters_Per_Volume" in source
+    assert "allow_estimated_fallback=Allow_Estimated_Fallback" in source
+    assert "pipeline.last_failures" in source
+    assert "raise RuntimeError" in source
 
 
 def test_notebook_has_one_fail_fast_bootstrap_with_validation():
