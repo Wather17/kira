@@ -15,12 +15,12 @@ torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate ...
 Páginas de mangá em resolução muito alta (ex: 4K/8K) podem exceder a memória VRAM da GPU ao tentar processar a página inteira de uma só vez.
 
 ### Solução
-Utilize a técnica de **processamento por blocos (tiles)** reduzindo o tamanho da janela com o parâmetro `-t` ou `--tile`:
+Utilize a técnica de **processamento por blocos (tiles)** reduzindo o tamanho da janela com a opção `--tile`.
 ```bash
 # Reduzir o tamanho do tile para 200 ou 300 pixels:
 kira process -i "./mangas" -o "./saida" --tile 200
 ```
-Você também pode habilitar a flag `--half` (padrão em GPUs NVIDIA) para utilizar precisão FP16 e economizar 50% de VRAM.
+O Kira usa FP16 automaticamente em CUDA. Para executar sem usar a GPU, passe `--device cpu`.
 
 ---
 
@@ -69,7 +69,7 @@ Leitores de e-book utilizam metadados internos incorporados no arquivo `.epub`, 
 ### Solução
 O Kira gera automaticamente o arquivo comercial `ComicInfo.xml` e passa as flags `--keepcomicinfo` e `--metadatatitle 2` para o conversor KCC. Certifique-se de que está utilizando a versão mais recente do Kira:
 ```bash
-git pull origin develop
+git pull --ff-only origin main
 pip install -e .
 ```
 

@@ -96,12 +96,9 @@ Os workers podem ler e gravar páginas em paralelo. A inferência é serializada
 - **Correção de Flag Crítica**: No KCC, argumentos curtos como `-hq` são interpretados pelo `argparse` do Python como `-h` (help) + `-q`. O Kira padroniza o uso estrito de `--hq` para garantir a conversão em alta qualidade sem abortar o processo.
 
 ### 2.4. Orquestração Remota sem Head ([`kira/colab_runner.py`](file:///home/henrique/projetos/kira/kira/colab_runner.py))
-- O módulo de execução remota utiliza o `google-colab-cli` para:
-  1. Alocar uma instância remota com GPU acelerada (`colab new --gpu T4`).
-  2. Montar o Google Drive de forma transparente (`colab drivemount`).
-  3. Disparar a versão mais recente do código (`colab exec`).
-  4. Transmitir o `stdout`/`stderr` em tempo real para o terminal local via subprocess streaming.
-  5. Desligar a instância automaticamente (`colab stop`) no bloco `finally`, prevenindo consumo acidental de créditos da nuvem.
+- O módulo de execução remota usa o `google-colab-cli` para abrir a sessão com `colab new -s <sessão> --gpu <gpu>` e enviar o script via `colab exec`.
+- O próprio script remoto chama `google.colab.drive.mount('/content/drive')` quando `/content/drive/MyDrive` ainda está indisponível. Depois instala as dependências e executa `kira process`.
+- O processo local transmite a saída do script para o terminal. Ao terminar, encerra a sessão com `colab stop` por padrão. O usuário pode manter a sessão aberta com `--no-stop`.
 
 ---
 
