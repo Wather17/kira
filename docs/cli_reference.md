@@ -116,7 +116,7 @@ Para consultar o plano e verificar quais volumes concluídos seriam pulados, exe
 kira process -i "./capitulos" -o "./saida_kindle" --resume --dry-run
 ```
 
-A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída do lote vem da execução normal. No modo oficial, a auditoria sinaliza lacunas dentro da faixa local em volumes com capítulos presentes, além de arquivos sem associação. Ative `--strict-chapters` para tratar esses avisos como erro.
+A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída do lote vem da execução normal. Na detecção automática, marcadores como `Story_Chapter_01` e `C01` indicam capítulos. Títulos como `Classic 01` continuam sendo processados como volumes independentes. No modo oficial, a auditoria sinaliza lacunas dentro da faixa local em volumes com capítulos presentes, além de arquivos sem associação. Ative `--strict-chapters` para tratar esses avisos como erro.
 
 Para ajustar o limite de um EPUB, use `--size-guard-mode auto --max-epub-mb 195`. O modo `auto` recomprime JPEGs e divide o livro em partes quando necessário. Use `compress` para apenas recomprimir, `warn` para receber um aviso ou `off` para desativar. Ao retomar uma execução anterior à guarda de tamanho, use `--size-guard-mode off` para manter a configuração do lote antigo.
 

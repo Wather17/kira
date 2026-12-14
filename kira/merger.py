@@ -140,6 +140,16 @@ def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
     return None
 
 
+_CHAPTER_SEPARATORS = r"[\s_\-.]*"
+_CHAPTER_PREFIX = rf"(?<![^\W_])(?:chapter|cap[ií]tulo|ch|cap|c){_CHAPTER_SEPARATORS}"
+_CHAPTER_NAME = re.compile(rf"{_CHAPTER_PREFIX}\d", re.IGNORECASE)
+
+
+def has_chapter_prefix(name: str) -> bool:
+    """Require a chapter marker delimited from the preceding word."""
+    return _CHAPTER_NAME.search(name) is not None
+
+
 def discover_chapter_items(chapters_dir: Union[str, Path]) -> List[Path]:
     """Discover local chapter archives or image folders in natural order."""
     chapters_path = Path(chapters_dir).resolve()
@@ -229,11 +239,10 @@ class VolumeMerger:
     @staticmethod
     def _match_chapter(candidates: List[Path], chapter_num: Union[int, float]) -> List[Path]:
         number = rf"0*{re.escape(str(chapter_num))}(?!\d)"
-        prefixes = r"[\s_\-\.]*"
         pattern = re.compile(
-            rf"(?:ch|chapter|cap|capitulo|#){prefixes}{number}"
-            rf"|\({prefixes}{number}{prefixes}\)"
-            rf"|\[{prefixes}{number}{prefixes}\]",
+            rf"(?:{_CHAPTER_PREFIX}|#{_CHAPTER_SEPARATORS}){number}"
+            rf"|\({_CHAPTER_SEPARATORS}{number}{_CHAPTER_SEPARATORS}\)"
+            rf"|\[{_CHAPTER_SEPARATORS}{number}{_CHAPTER_SEPARATORS}\]",
             re.IGNORECASE,
         )
         return [item for item in candidates if pattern.search(item.name)]

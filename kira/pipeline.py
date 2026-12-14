@@ -923,11 +923,12 @@ class MangaPipeline:
             )
 
     def _group_directory_items(self, items: List[Path]) -> bool:
-        chapter_items = any(
-            re.search(r"(?:ch|chapter|cap|c)[\s_\-\.]*\d+", item.name, re.IGNORECASE)
-            for item in items
+        from kira.merger import has_chapter_prefix
+
+        return len(items) >= 2 and (
+            self.auto_merge_mode in ("chunks", "off_single")
+            or any(has_chapter_prefix(item.name) for item in items)
         )
-        return len(items) >= 2 and (chapter_items or self.auto_merge_mode in ("chunks", "off_single"))
 
     def plan_batch(
         self,
