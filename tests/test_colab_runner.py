@@ -172,6 +172,37 @@ def test_run_pipeline_on_colab_uses_home_bin_fallback():
         assert new_cmds[0][0] == str(Path("/usr/otheruser/.local/bin/colab"))
         assert "/home/henrique" not in str(new_cmds[0][0])
 
+def test_run_pipeline_on_colab_defaults_to_l4_gpu():
+    assert signature(run_pipeline_on_colab).parameters["gpu"].default == "L4"
+
+    mock_subprocess_run = MagicMock()
+    mock_subprocess_run.returncode = 0
+    mock_subprocess_run.stdout = "OK"
+
+    mock_popen = MagicMock()
+    mock_popen.stdout.readline.side_effect = ["Completed!\n", ""]
+    mock_popen.returncode = 0
+
+    captured_cmds = []
+
+    def record_run(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        return mock_subprocess_run
+
+    with patch("shutil.which", return_value="/usr/bin/colab"), \
+         patch("os.path.exists", return_value=True), \
+         patch("subprocess.run", side_effect=record_run), \
+         patch("subprocess.Popen", return_value=mock_popen):
+        res = run_pipeline_on_colab(
+            input_path="Manga_Inputs",
+            output_dir="Kindle_Outputs",
+        )
+
+    assert res is True
+    new_cmds = [c for c in captured_cmds if "new" in c]
+    assert new_cmds and new_cmds[0][new_cmds[0].index("--gpu") + 1] == "L4"
+
+
 def test_run_pipeline_on_colab_success():
     mock_subprocess_run = MagicMock()
     mock_subprocess_run.returncode = 0

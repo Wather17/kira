@@ -181,3 +181,17 @@ def test_colab_run_validates_and_forwards_auto_merge_options():
     assert kwargs["chapters_per_volume"] == 8
     assert kwargs["volume_mapping"] == "MyDrive/map.json"
     assert kwargs["allow_estimated_fallback"] is True
+
+
+def test_colab_run_defaults_to_l4_and_accepts_t4_and_a100():
+    runner = CliRunner()
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as mock_run:
+        res_default = runner.invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out"])
+    assert res_default.exit_code == 0, res_default.output
+    assert mock_run.call_args.kwargs["gpu"] == "L4"
+
+    for gpu in ("T4", "A100"):
+        with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as mock_run:
+            res = runner.invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out", "--gpu", gpu])
+        assert res.exit_code == 0, res.output
+        assert mock_run.call_args.kwargs["gpu"] == gpu

@@ -11,8 +11,14 @@ O Kira suporta **três formas flexíveis** de utilização com o Google Colab:
 Esta é a forma mais prática e rápida. Você não precisa abrir nenhum navegador:
 
 ```bash
+# Padrão: GPU NVIDIA L4 (24 GB VRAM, Colab Pro / Compute Units)
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs"
+
+# Tier gratuito do Colab: selecione explicitamente a GPU T4 (16 GB VRAM)
 kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 ```
+
+> **Nota sobre GPU padrão (`L4`)**: `kira colab-run` usa `--gpu L4` por padrão para aproveitar 24 GB de VRAM e melhor throughput. A L4 consome Compute Units em contas Colab Pro; no plano gratuito, informe `--gpu T4`. Durante o upscaling, o Kira detecta o perfil da GPU em runtime (`A100`, `L4`, `T4`, GPU < 12 GB ou `CPU`), monitora VRAM/RAM/disco e executa recuperação automática de `CUDA OutOfMemoryError` reduzindo temporariamente o `tile` antes de recorrer ao fallback Lanczos.
 
 ### O que acontece nos bastidores:
 1. O Kira provisiona uma sessão remota no Google Colab com a GPU selecionada.
@@ -30,7 +36,7 @@ Se você preferir uma interface visual em células interativas:
 
 1. Abra o arquivo [`Kira_Manga_Pipeline.ipynb`](file:///home/henrique/projetos/kira/Kira_Manga_Pipeline.ipynb) no [Google Colab Web](https://colab.research.google.com).
 2. Selecione o ambiente de execução com GPU:
-   - Menu: **Ambiente de Execução** ➔ **Alterar tipo de ambiente de execução** ➔ **T4 GPU**.
+   - Menu: **Ambiente de Execução** ➔ **Alterar tipo de ambiente de execução** ➔ **L4 GPU** (recomendado no Colab Pro / Compute Units) ou **T4 GPU** (tier gratuito).
 3. Execute as células sequencialmente:
    - **Célula 1**: Montagem do Google Drive (`drive.mount('/content/drive')`).
    - **Célula 2**: Bootstrap único do Kira, dependências, ferramentas de arquivo e KCC. A célula valida o checkout, as dependências, o import do pipeline e a versão do KCC antes de concluir.

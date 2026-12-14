@@ -149,7 +149,7 @@ if res.returncode != 0:
 def run_pipeline_on_colab(
     input_path: str,
     output_dir: str,
-    gpu: str = "T4",
+    gpu: str = "L4",
     model: str = "RealESRGAN_x4plus_anime_6B",
     profile: str = "K11",
     output_format: str = "EPUB",
