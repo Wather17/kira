@@ -904,3 +904,60 @@ def test_plan_batch_inspects_nested_archive_without_writing_output(tmp_path):
     assert plan["items"][0]["title"] == "Example_Vol_01"
     assert plan["items"][0]["chapters"] == ["Chapter_01.cbz", "Chapter_02.cbz"]
     assert not output.exists()
+
+
+@pytest.mark.parametrize("write_report", [True, False])
+def test_pipeline_writes_partial_batch_report_when_enabled(tmp_path, write_report):
+    from kira.report import REPORT_FILENAME
+
+    source = tmp_path / "inputs"
+    source.mkdir()
+    good = _make_cbz(tmp_path, "Volume_01", 2)
+    good.rename(source / good.name)
+    broken = source / "Volume_02.cbz"
+    broken.write_text("invalid CBZ")
+    output = tmp_path / "outputs"
+    pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ", write_report=write_report)
+
+    assert len(pipeline.process_directory(source, output)) == 1
+    assert len(pipeline.last_failures) == 1
+    report = output / REPORT_FILENAME
+    assert report.exists() is write_report
+    assert pipeline.last_report_path == (report if write_report else None)
+    if write_report:
+        assert "## Falhas" in report.read_text()
+        assert "Volume_02.cbz" in report.read_text()
+        before = report.read_bytes()
+        pipeline.plan_batch(source / good.name, output, resume=True)
+        assert report.read_bytes() == before
+
+
+def test_pipeline_report_stays_outside_batch_zip(tmp_path):
+    import zipfile
+    from kira.report import REPORT_FILENAME
+
+    sources = tmp_path / "inputs"
+    sources.mkdir()
+    book = _make_cbz(tmp_path, "Volume_01", 1)
+    book.rename(sources / book.name)
+    output = tmp_path / "outputs"
+    output.mkdir()
+    previous = output / REPORT_FILENAME
+    previous.write_text("previous batch")
+    pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ")
+    results = pipeline.process_directory(sources, output, zip_batch=True)
+    assert len(results) == 2
+    with zipfile.ZipFile(results[-1]["output"]) as archive:
+        assert archive.namelist() == ["Volume_01.cbz"]
+    assert "Livros na saída · 1" in previous.read_text()
+    assert results[-1]["title"] not in previous.read_text()
+
+
+def test_pipeline_writes_a_report_when_every_input_fails(tmp_path):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "broken.cbz").write_text("invalid CBZ")
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+    assert pipeline.process_directory(inputs, tmp_path / "out") == []
+    assert "Livros na saída · 0" in pipeline.last_report_path.read_text()
+    assert "broken.cbz" in pipeline.last_report_path.read_text()

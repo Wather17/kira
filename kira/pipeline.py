@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from kira.canvas import CanvasConfig
 from kira.converter import KindleConverter
 from kira.extractor import MangaExtractor
+from kira.report import write_batch_report
 from kira.resources import (
     AdaptiveResourceGovernor,
     GovernorConfig,
@@ -168,6 +169,7 @@ class MangaPipeline:
         strict_chapters: bool = False,
         size_guard_mode: str = "auto",
         max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
+        write_report: bool = True,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -244,6 +246,8 @@ class MangaPipeline:
 
         self.auto_merge_mode = auto_merge_mode
         self.strict_chapters = strict_chapters
+        self.write_report = write_report
+        self.last_report_path: Optional[Path] = None
         self.size_guard = SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         self.volume_mapping = volume_mapping
         self.chapters_per_volume = chapters_per_volume
@@ -1026,6 +1030,8 @@ class MangaPipeline:
         """
         Process all manga archives or image folders inside an input directory.
         """
+        batch_started = time.monotonic()
+        self.last_report_path = None
         resume = resume or zip_batch
         in_path = resolve_google_drive_path(str(input_dir))
         out_path = resolve_google_drive_path(str(output_dir))
@@ -1064,6 +1070,7 @@ class MangaPipeline:
         grouping_mapping_source = None
         grouping_plan = []
         temp_dirs_to_clean: List[Path] = []
+        results: List[Dict[str, Any]] = []
 
         try:
             if self._group_directory_items(items_to_process):
@@ -1179,16 +1186,37 @@ class MangaPipeline:
                 item_labels=[str(item) for item in items_to_process],
                 record_failures=True,
             )
-            results: List[Dict[str, Union[str, Path, int, float]]] = []
             for chunk in per_item_results:
                 results.extend(chunk)
             if zip_batch and not self.last_failures:
-                results.append(self.create_batch_zip(out_path))
+                try:
+                    results.append(self.create_batch_zip(out_path))
+                except (OSError, RuntimeError) as exc:
+                    self.last_failures.append({"item": "Batch ZIP", "error": str(exc)})
+                    raise
 
             return results
         finally:
             for temp_path in temp_dirs_to_clean:
                 shutil.rmtree(temp_path, ignore_errors=True)
+            if self.write_report and (results or self.last_failures):
+                try:
+                    self.last_report_path = write_batch_report(
+                        out_path, results, self.last_failures,
+                        {
+                            "model": self.upscaler.model_name,
+                            "profile": self.converter.profile,
+                            "format": self.converter.output_format,
+                            "canvas": self.converter.canvas.enabled,
+                            "auto_merge_mode": self.auto_merge_mode,
+                            "device": self.upscaler.device_str,
+                            "gpu": self.gpu_profile.gpu_name,
+                            "elapsed_seconds": time.monotonic() - batch_started,
+                        },
+                        warnings=self.last_merge_warnings,
+                    )
+                except OSError as exc:
+                    print(f"[Kira Pipeline Warning] Failed to write the batch report: {exc}")
 
     @staticmethod
     def _validate_batch_zip(path: Path, expected_members: Optional[List[str]] = None) -> List[str]:

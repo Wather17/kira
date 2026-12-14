@@ -56,6 +56,7 @@ kira process [OPÇÕES]
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
 | `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
 | `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
+| `--report / --no-report` | `FLAG` | `True` | Salva `batch_report.md` ao processar uma pasta em lote. |
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
@@ -119,6 +120,8 @@ A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída 
 
 Para ajustar o limite de um EPUB, use `--size-guard-mode auto --max-epub-mb 195`. O modo `auto` recomprime JPEGs e divide o livro em partes quando necessário. Use `compress` para apenas recomprimir, `warn` para receber um aviso ou `off` para desativar. Ao retomar uma execução anterior à guarda de tamanho, use `--size-guard-mode off` para manter a configuração do lote antigo.
 
+Ao concluir um lote, consulte `OUTPUT/batch_report.md` para ver os livros, partes, páginas puladas, avisos e falhas. O `--dry-run` exibe o plano no terminal. Use `--no-report` para desativar a escrita do relatório no processamento de uma pasta.
+
 ## 2. `kira colab-run`
 Aloca uma máquina virtual com GPU NVIDIA no Google Colab remotamente, monta o Google Drive, executa o pipeline e desliga a VM automaticamente ao terminar.
 
@@ -156,6 +159,7 @@ kira colab-run [OPÇÕES]
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
 | `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
 | `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
+| `--report / --no-report` | `FLAG` | `True` | Salva `batch_report.md` ao processar uma pasta em lote. |
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |

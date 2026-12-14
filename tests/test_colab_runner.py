@@ -340,3 +340,15 @@ def test_colab_script_passes_epub_size_limit_and_mode():
     assert command[command.index("--max-epub-mb") + 1] == "196.5"
     with pytest.raises(ValueError, match="size_guard_mode"):
         run_pipeline_on_colab("Manga", "Out", size_guard_mode="invalid")
+
+
+@pytest.mark.parametrize("enabled,flag", [(False, "--no-report"), (True, "--report")])
+def test_colab_script_forwards_write_report(enabled, flag):
+    script = _build_remote_script_code(
+        "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
+        write_report=enabled,
+    )
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    assert flag in run.call_args.args[0]
