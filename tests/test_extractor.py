@@ -177,3 +177,77 @@ def test_extractor_accepts_legit_cbz():
         extractor = MangaExtractor(temp_dir=tmp_path / "out")
         extracted_dir, pages = extractor.extract(cbz_file)
         assert len(pages) == 2
+
+
+@pytest.fixture
+def unrar_only(monkeypatch):
+    monkeypatch.setattr("kira.extractor.rarfile", None)
+    monkeypatch.setattr("kira.extractor.shutil.which", lambda name: "/usr/bin/unrar" if name == "unrar" else None)
+
+
+def test_unrar_validates_listing_and_extracts_to_positional_directory(tmp_path, monkeypatch, unrar_only):
+    import os
+    import subprocess
+
+    archive = tmp_path / "book title.rar"
+    output = tmp_path / "out dir"
+    listing = (
+        "\nUNRAR 7.00 freeware\n\nArchive: book title.rar\nDetails: RAR 5\n\n"
+        "        Name: Chapter\n        Type: Directory\n\n"
+        "        Name: Chapter/page 1.jpg\n        Type: File\n        Size: 5\n"
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, listing if cmd[1] == "vt" else "", "")
+
+    monkeypatch.setattr("kira.extractor.subprocess.run", fake_run)
+    MangaExtractor(temp_dir=tmp_path / "temp")._extract_rar(archive, output)
+
+    assert calls == [
+        ["/usr/bin/unrar", "vt", "-p-", "-cfg-", "-c-", str(archive)],
+        ["/usr/bin/unrar", "x", "-y", "-p-", "-cfg-", "-c-", str(archive), str(output) + os.sep],
+    ]
+
+
+@pytest.mark.parametrize("listing,max_entries,max_size,error,message", [
+    ("Name: page.jpg\nType: File\nSize: 21", 5, 20, ValueError, "uncompressed size"),
+    ("Name: one.jpg\nType: File\nSize: 1\n\nName: two.jpg\nType: File\nSize: 1", 1, 20, ValueError, "entries"),
+    ("Name: ../page.jpg\nType: File\nSize: 1", 5, 20, ValueError, "path traversal"),
+    ("Name: link.jpg\nType: Unix symlink\nSize: 0", 5, 20, ValueError, "symlink"),
+    ("Name: link.jpg\nType: Hard link", 5, 20, ValueError, "symlink"),
+    ("Name: page.jpg\nType: File", 5, 20, RuntimeError, "Unrecognized"),
+    ("", 5, 20, RuntimeError, "Unrecognized"),
+])
+def test_unrar_preflight_prevents_extraction(tmp_path, monkeypatch, unrar_only, listing, max_entries, max_size, error, message):
+    import subprocess
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[1] == "vt"
+        return subprocess.CompletedProcess(cmd, 0, listing, "")
+
+    monkeypatch.setattr("kira.extractor.subprocess.run", fake_run)
+    extractor = MangaExtractor(tmp_path, max_zip_entries=max_entries, max_total_uncompressed=max_size)
+    with pytest.raises(error, match=message):
+        extractor._extract_rar(tmp_path / "book.rar", tmp_path / "out")
+
+
+def test_unrar_preflight_reports_listing_failure(tmp_path, monkeypatch, unrar_only):
+    import subprocess
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[1] == "vt"
+        return subprocess.CompletedProcess(cmd, 2, "", "archive broken")
+
+    monkeypatch.setattr("kira.extractor.subprocess.run", fake_run)
+    with pytest.raises(RuntimeError, match="archive broken"):
+        MangaExtractor(tmp_path)._extract_rar(tmp_path / "book.rar", tmp_path / "out")
+
+
+def test_7z_listing_accepts_empty_directory_size(tmp_path, monkeypatch):
+    import subprocess
+
+    listing = "----------\nPath = Chapter\nSize = \nAttributes = D\n\nPath = Chapter/01.jpg\nSize = 5\n"
+    monkeypatch.setattr("kira.extractor.subprocess.run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, listing, ""))
+    MangaExtractor(tmp_path, max_total_uncompressed=5)._validate_7z_listing("/usr/bin/7z", tmp_path / "book.rar")

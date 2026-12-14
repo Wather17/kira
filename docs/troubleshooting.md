@@ -41,6 +41,10 @@ Instale os utilitários de descompactação no Linux / WSL2:
 sudo apt update && sudo apt install -y p7zip-full unrar
 ```
 
+Quando apenas o UnRAR está disponível, o Kira usa sua listagem técnica para
+validar caminhos, tipos de entrada e limites de extração antes de gravar páginas.
+Se a listagem falhar ou não puder ser interpretada, a extração é interrompida.
+
 ---
 
 ## 3. Comportamento em Modo Offline ou com Falha nas APIs
