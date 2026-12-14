@@ -569,7 +569,7 @@ class MangaPipeline:
         Process a single manga archive or image directory.
 
         Steps:
-            1. Extract pages (CBZ, ZIP, CBR, RAR, or directory)
+            1. Extract pages (CBZ, ZIP, CBR, RAR, PDF, or directory)
             2. Upscale images with Real-ESRGAN
             3. Convert upscaled images to Kindle format (EPUB/MOBI/AZW3) via KCC
         """
@@ -596,6 +596,7 @@ class MangaPipeline:
                 and self.auto_merge_mode != "off_single"
                 and input_path.is_file()
                 and input_path.suffix.lower() in SUPPORTED_ARCHIVE_EXTS
+                and input_path.suffix.lower() != ".pdf"
             ):
                 previous_batch = store.data.get("batch") or {}
                 source_signature = input_fingerprint(input_path)
