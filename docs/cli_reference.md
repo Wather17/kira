@@ -5,15 +5,18 @@ O **Kira** oferece uma interface de terminal rica, colorida e totalmente interat
 ```
 Usage: kira [OPTIONS] COMMAND [ARGS]...
 
-  Kira - AI Manga Upscaling & Kindle Converter Pipeline.
+  Kira - Manga Upscaling & Kindle Adaptation Pipeline.
 
 Commands:
   process        Run end-to-end upscale & Kindle conversion pipeline.
   colab-run      Provision a remote Google Colab GPU instance and run...
   merge-volumes  Merge individual chapter CBZ files or folders into...
-  colab-setup    Display environment verification & Google Drive mount...
+  audit          Audit an EPUB offline and write reproducible per-page evidence.
+  colab-setup    Install required dependencies inside a Google Colab notebook...
   info           Display system info, CUDA status, and available models.
 ```
+
+As opções globais são `kira --help` e `kira --version`. Use `kira <comando> --help` para ver a ajuda de cada comando.
 
 ---
 
@@ -29,30 +32,32 @@ kira process [OPÇÕES]
 
 | Flag / Parâmetro | Tipo | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.rar`) ou pasta contendo volumes/capítulos. |
+| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`) ou pasta contendo volumes/capítulos. |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de destino para os e-books gerados. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA (`RealESRGAN_x4plus_anime_6B`, `realesr-animevideov3`, `RealESRGAN_x4plus`). |
-| `-s, --scale` | `INT` | `4` | Fator de ampliação de escala do upscaler (2, 3 ou 4). |
-| `-t, --tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` desativa. |
-| `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). |
+| `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` desativa. |
+| `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). Os aliases `KPW3` e `K345` são aceitos por compatibilidade. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato do arquivo final (`EPUB`, `CBZ`, `KFX`). `AZW3`/`MOBI` são mapeados para EPUB com aviso (requisito do Send to Kindle). |
-| `--half / --no-half` | `FLAG` | Auto | Forçar ou desativar inferência em FP16 (Half-Precision). |
-| `--grayscale / --no-grayscale` | `FLAG` | `False` | Converter páginas para escala de cinza pura antes do upscale. |
-| `--manga-style / --webtoon` | `FLAG` | `--manga-style` | Leitura da direita para a esquerda (Mangá) ou rolagem contínua (Webtoon). |
-| `--gamma` | `FLOAT` | `1.0` | Correção gama de contraste para telas e-Ink (ex: 1.1 para tons mais escuros). |
+| `--grayscale / --color` | `FLAG` | `False` | Converte as páginas para tons de cinza depois do upscale. O padrão preserva a cor. |
+| `--gamma` | `FLOAT` | `1.0` | Fator de correção de gama passado ao KCC. |
 | `--cropping` | `INT` | `0` | Modo de corte automático do KCC (`0` desabilitado — preserva a página original, `1` margens, `2` margens + número de página). |
 | `--preserve-margin` | `INT` | `0` | Percentual de margem que o KCC preserva depois do crop. |
 | `--canvas / --no-canvas` | `FLAG` | Automático | Ativo para EPUB/K11. Use `--no-canvas` para desligar. |
-| `--canvas-top` / `--canvas-bottom` | `FLOAT` | `2.0` / `2.0` | Margens de segurança superior e inferior do canvas, em percentual. |
-| `--canvas-left` / `--canvas-right` | `FLOAT` | `3.0` / `3.0` | Margens de segurança laterais do canvas, em percentual. |
-| `--keep-extracted` | `FLAG` | `False` | Manter a pasta de imagens descompactadas após o término. |
-| `--keep-cbz / --no-keep-cbz`| `FLAG` | `--keep-cbz` | Salvar uma cópia das imagens ampliadas em `.cbz` na pasta de saída. |
+| `--canvas-top` | `FLOAT` | `2.0` | Margem superior do canvas, em percentual. |
+| `--canvas-bottom` | `FLOAT` | `2.0` | Margem inferior do canvas, em percentual. |
+| `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
+| `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
+| `--device` | `TEXT` | `None` | Dispositivo do upscale (`cuda`, `cpu` ou `mps`). Sem a opção, a seleção é automática. |
+| `--max-dim` | `INT` | `2400` | Tamanho máximo do lado mais longo de uma página ampliada, em pixels. |
+| `--keep-cbz / --no-cbz` | `FLAG` | `True` | Guarda um CBZ intermediário com as imagens ampliadas quando o formato principal é outro. |
 | `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles (`official` falha explicitamente se gerar 0 volumes sem fallback). |
 | `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
-| `--resume / --no-resume` | `FLAG` | `--no-resume` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
-| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
+| `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
+| `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale das páginas. |
+| `-v, --verbose` | `FLAG` | `False` | Exibe logs adicionais, incluindo mensagens dos blocos do Real-ESRGAN. |
 
 ### Exemplos de Uso
 ```bash
@@ -106,16 +111,20 @@ kira colab-run [OPÇÕES]
 | `--cropping` | `INT` | `0` | Modo de corte automático do KCC. |
 | `--preserve-margin` | `INT` | `0` | Percentual de margem preservado pelo KCC. |
 | `--canvas / --no-canvas` | `FLAG` | Automático | Ativo para EPUB/K11. Use `--no-canvas` para desligar. |
-| `--canvas-top/bottom` | `FLOAT` | `2.0` / `2.0` | Margens verticais do canvas, em percentual. |
-| `--canvas-left/right` | `FLOAT` | `3.0` / `3.0` | Margens laterais do canvas, em percentual. |
-| `--session-name` | `TEXT` | `kira-gpu-worker` | Nome da sessão no Colab CLI. |
-| `--auto-stop / --no-stop` | `FLAG` | `--auto-stop` | Liberar a VM e parar a GPU imediatamente ao finalizar o lote. |
+| `--canvas-top` | `FLOAT` | `2.0` | Margem superior do canvas, em percentual. |
+| `--canvas-bottom` | `FLOAT` | `2.0` | Margem inferior do canvas, em percentual. |
+| `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
+| `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
+| `--tile` | `INT` | `600` | Tamanho inicial do bloco do Real-ESRGAN na GPU remota. |
+| `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale remoto. |
+| `--session-name` | `TEXT` | `kira-remote` | Nome da sessão no Colab CLI. |
+| `--auto-stop / --no-stop` | `FLAG` | `True` | Encerra a sessão ao final da execução. Use `--no-stop` para mantê-la aberta. |
 | `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles na execução remota. |
 | `--volume-mapping` | `TEXT` | `None` | Caminho no Google Drive para JSON/YAML customizado de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume em `chunks` (ou fallback em `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
-| `--resume / --no-resume` | `FLAG` | `--no-resume` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
-| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
+| `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
 
 ### Exemplos de Uso
 ```bash
@@ -168,8 +177,28 @@ kira merge-volumes -i "./capitulos" -o "./volumes" -t "Death Note" --allow-estim
 
 ---
 
-## 4. `kira info`
-Exibe o status do hardware local, disponibilidade de CUDA, versões instaladas e tabela de modelos.
+## 4. `kira audit`
+
+Inspeciona um EPUB local e grava evidências por página em `report.json`. Aceita uma origem opcional para comparação visual e pode salvar prévias em um navegador compatível.
+
+| Flag / Parâmetro | Tipo | Padrão | Descrição |
+| :--- | :--- | :--- | :--- |
+| `--epub` **(Obrigatório)** | `PATH` | — | Arquivo EPUB a inspecionar. |
+| `-o, --report` **(Obrigatório)** | `PATH` | — | Pasta para o relatório e as prévias. |
+| `-i, --input` | `PATH` | `None` | CBZ, pasta de páginas ou imagem original. |
+| `--upscaled` | `PATH` | `None` | CBZ ou pasta após o upscale. Se fornecido, é a origem usada na comparação visual. |
+| `-p, --profile` | `CHOICE` | `K11` | Perfil da prévia. A opção aceita `K11`. |
+| `--preview / --no-preview` | `FLAG` | `True` | Gera prévias aproximadas se houver navegador compatível. |
+| `--baseline` | `PATH` | `None` | Relatório anterior para detectar mudanças. |
+
+```bash
+kira audit --epub "./kindle/Monster_Vol_01.epub" --upscaled "./upscaled-pages" --report "./audit" --no-preview
+```
+
+---
+
+## 5. `kira info`
+Exibe o status do hardware local, disponibilidade de CUDA, versões instaladas e tabela de modelos. O comando aceita apenas a opção de ajuda.
 
 ```bash
 kira info
@@ -177,8 +206,8 @@ kira info
 
 ---
 
-## 5. `kira colab-setup`
-Instala as dependências em um notebook Google Colab: pacotes Python, o KCC oficial via `pip install git+https://github.com/ciromattia/kcc.git` e utilitários de sistema. Valida o exit code de cada passo e a versão do KCC ao final — falha com mensagem clara em vez de concluir silenciosamente.
+## 6. `kira colab-setup`
+Instala as dependências no Python da sessão do Google Colab. Isso inclui a revisão do BasicSR compatível com Python 3.13, `requests`, `jedi`, o KCC oficial e os descompactadores do sistema. O comando interrompe o setup se uma instalação falhar ou se o KCC instalado for anterior à versão 10. Aceita apenas a opção de ajuda.
 
 ```bash
 kira colab-setup

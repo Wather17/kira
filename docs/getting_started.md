@@ -9,7 +9,7 @@ Este guia orienta o passo a passo completo para configurar o **Kira Manga Pipeli
 Antes de instalar o Kira, certifique-se de que sua máquina possui:
 - **Python**: Versão 3.10 ou superior (`python3 --version`).
 - **Git**: Para clonar o repositório (`git --version`).
-- **Placa de Vídeo (Opcional)**: GPU NVIDIA com suporte a CUDA para aceleração local por IA (se você não tiver GPU NVIDIA local, poderá usar o comando `kira colab-run` para processar gratuitamente na nuvem do Google Colab).
+- **Placa de Vídeo (Opcional)**: GPU NVIDIA com suporte a CUDA para aceleração local por IA (se você não tiver GPU NVIDIA local, poderá usar o comando `kira colab-run` para processar em uma GPU remota no Google Colab).
 - **Descompactadores de Sistema (Opcional, para arquivos `.rar` / `.cbr`)**:
   ```bash
   # No Debian / Ubuntu / WSL2:
@@ -64,7 +64,7 @@ Execute o comando de ajuda para confirmar que o executável `kira` está ativo:
 ```bash
 kira --help
 ```
-Você verá a tela de boas-vindas com todos os subcomandos disponíveis (`process`, `colab-run`, `merge-volumes`, `colab-setup`, `info`).
+Você verá a tela de boas-vindas com todos os subcomandos disponíveis (`process`, `colab-run`, `merge-volumes`, `audit`, `colab-setup`, `info`).
 
 ---
 
