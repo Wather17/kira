@@ -282,3 +282,18 @@ def test_cli_forwards_smart_upscale_threshold(tmp_path):
             result = CliRunner().invoke(cli, [*command, "--smart-upscale-min-dim", "-1"])
             assert result.exit_code == 2
             assert "Invalid value" in result.output
+
+
+def test_cli_passes_auto_levels(tmp_path):
+    source = tmp_path / "input.cbz"
+    source.touch()
+    commands = (
+        (["process", "-i", str(source), "-o", str(tmp_path / "out")], "kira.cli.MangaPipeline"),
+        (["colab-run", "-i", "Manga", "-o", "Out"], "kira.colab_runner.run_pipeline_on_colab"),
+    )
+    for command, target in commands:
+        with patch(target) as handler, patch("kira.cli._print_summary"):
+            for flags, enabled in (([], False), (["--auto-levels"], True), (["--no-auto-levels"], False)):
+                result = CliRunner().invoke(cli, [*command, *flags])
+                assert result.exit_code == 0, result.output
+                assert handler.call_args.kwargs["auto_levels"] is enabled

@@ -70,6 +70,8 @@ def cli():
 @click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
               default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
               help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
+@click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
+              help="Clean washed-out scans with automatic black and white levels.")
 def process(
     input_path: str,
     output_dir: str,
@@ -102,6 +104,7 @@ def process(
     vram_low_watermark: float,
     workers: int,
     smart_upscale_min_dim: int,
+    auto_levels: bool,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -163,6 +166,7 @@ def process(
             verbose=verbose,
             workers=workers,
             smart_upscale_min_dim=smart_upscale_min_dim,
+            auto_levels=auto_levels,
             parallel_volumes=parsed_parallel_volumes,
             gpu_concurrency=parsed_gpu_concurrency,
             adaptive_vram=adaptive_vram,
@@ -385,6 +389,8 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
               default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
               help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
+@click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
+              help="Clean washed-out scans with automatic black and white levels.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -402,6 +408,7 @@ def colab_run(
     tile: int,
     workers: int,
     smart_upscale_min_dim: int,
+    auto_levels: bool,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -457,6 +464,7 @@ def colab_run(
         tile=tile,
         workers=workers,
         smart_upscale_min_dim=smart_upscale_min_dim,
+        auto_levels=auto_levels,
         cropping=cropping,
         preserve_margin=preserve_margin,
         canvas_enabled=canvas_enabled,

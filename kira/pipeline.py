@@ -163,6 +163,7 @@ class MangaPipeline:
         vram_high_watermark: float = 80.0,
         vram_low_watermark: float = 60.0,
         smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
+        auto_levels: bool = False,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -214,6 +215,7 @@ class MangaPipeline:
             half=half,
             device=device,
             grayscale=grayscale,
+            auto_levels=auto_levels,
             max_dimension=max_dimension,
             verbose=verbose,
             workers=workers,
@@ -478,6 +480,8 @@ class MangaPipeline:
         }
         if self.upscaler.smart_upscale_min_dim:
             config["upscaler"]["smart_upscale_min_dim"] = self.upscaler.smart_upscale_min_dim
+        if self.upscaler.auto_levels:
+            config["upscaler"]["auto_levels"] = True
         return config
 
     def _resolved_volume_mapping(self) -> Optional[Union[Path, Dict[int, List[int]]]]:

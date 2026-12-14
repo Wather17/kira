@@ -137,3 +137,9 @@ def test_notebook_exposes_smart_upscale_threshold():
     source = _config_cells()[0]
     assert 'Smart_Upscale_Min_Dim = 2000 #@param {type:"integer"}' in source
     assert "smart_upscale_min_dim=Smart_Upscale_Min_Dim" in source
+
+
+def test_notebook_exposes_auto_levels_option():
+    source = _config_cells()[0]
+    assert 'Auto_Levels_EInk = False #@param {type:"boolean"}' in source
+    assert "auto_levels=Auto_Levels_EInk" in source

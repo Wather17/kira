@@ -398,3 +398,22 @@ def test_smart_upscale_validates_and_clones_threshold():
     with pytest.raises(ValueError, match="smart_upscale_min_dim"):
         MangaUpscaler(smart_upscale_min_dim=-1)
     assert MangaUpscaler(smart_upscale_min_dim=550).create_isolated_upscaler().smart_upscale_min_dim == 550
+
+
+@pytest.mark.parametrize("grayscale", [False, True])
+def test_auto_levels_is_opt_in_on_smart_skipped_pages(tmp_path, grayscale):
+    scan = np.full((30, 40), 220, dtype=np.uint8)
+    scan[:, :10] = 45
+    source = tmp_path / "scan.png"
+    Image.fromarray(scan).save(source)
+    upscaler = MangaUpscaler(smart_upscale_min_dim=1, grayscale=grayscale)
+    unchanged = upscaler.upscale_image(source, tmp_path / "unchanged.png")
+    with Image.open(unchanged) as image:
+        np.testing.assert_array_equal(np.asarray(image.convert("L")), scan)
+
+    adjusted = MangaUpscaler(smart_upscale_min_dim=1, grayscale=grayscale, auto_levels=True)
+    worker = adjusted.create_isolated_upscaler()
+    output = worker.upscale_image(source, tmp_path / "adjusted.png")
+    with Image.open(output) as image:
+        assert image.mode == ("L" if grayscale else "RGB")
+        assert image.convert("L").getextrema() == (0, 255)
