@@ -61,7 +61,10 @@ while IFS= read -r record || [[ -n "$record" ]]; do
     exit 1
   fi
 
-  IFS=$'\t' read -r encoded_num encoded_title encoded_labels encoded_body encoded_comments <<< "$record"
+  # Bash colapsa tabs consecutivos em IFS. O separador de unidades não
+  # pertence ao alfabeto Base64 e mantém os campos intermediários vazios.
+  encoded_fields=${record//$'\t'/$'\x1f'}
+  IFS=$'\x1f' read -r encoded_num encoded_title encoded_labels encoded_body encoded_comments <<< "$encoded_fields"
   if ! num=$(decode_base64 "$encoded_num") || ! title=$(decode_base64 "$encoded_title") \
     || ! labels=$(decode_base64 "$encoded_labels") || ! body=$(decode_base64 "$encoded_body") \
     || ! comments=$(decode_base64 "$encoded_comments"); then
