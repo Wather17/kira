@@ -1,11 +1,13 @@
+from dataclasses import dataclass
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 try:
     import rarfile
@@ -16,6 +18,17 @@ from kira.utils import SUPPORTED_ARCHIVE_EXTS, get_image_files, get_safe_temp_di
 
 MAX_ZIP_ENTRIES = 100_000
 MAX_TOTAL_UNCOMPRESSED_BYTES = 40 * 1024**3
+
+
+
+@dataclass(frozen=True)
+class _ListedRarMember:
+    filename: str
+    file_size: int
+    linked: bool = False
+
+    def is_symlink(self) -> bool:
+        return self.linked
 
 
 class MangaExtractor:
@@ -127,7 +140,7 @@ class MangaExtractor:
                 archive.extract(member, output_dir)
 
     def _extract_rar(self, rar_path: Path, output_dir: Path) -> None:
-        """Extract RAR / CBR archive using rarfile or 7z system binary fallback."""
+        """Extract RAR / CBR archive using rarfile, 7z, or UnRAR."""
         if rarfile is not None:
             try:
                 with rarfile.RarFile(rar_path, 'r') as archive:
@@ -139,12 +152,19 @@ class MangaExtractor:
             except Exception:
                 pass
 
-        # Fallback to system 7z binary if available. List before extracting so
-        # the same entry and uncompressed-size limits apply to both backends.
-        seven_zip = shutil.which('7z') or shutil.which('7za') or shutil.which('unrar')
+        # The system backends use distinct listing and destination syntax.
+        seven_zip = shutil.which('7z') or shutil.which('7za')
         if seven_zip:
             self._validate_7z_listing(seven_zip, rar_path)
             cmd = [seven_zip, 'x', '-y', f'-o{output_dir}', str(rar_path)]
+        else:
+            unrar = shutil.which('unrar')
+            cmd = None
+            if unrar:
+                self._validate_unrar_listing(unrar, rar_path)
+                cmd = [unrar, 'x', '-y', '-p-', '-cfg-', '-c-', str(rar_path), str(output_dir) + os.sep]
+
+        if cmd:
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode == 0:
                 return
@@ -153,7 +173,7 @@ class MangaExtractor:
             f"Failed to extract RAR archive {rar_path}. Please install `unrar` or `p7zip-full`."
         )
 
-    def _validate_rar_members(self, members: List[object], rar_path: Path) -> None:
+    def _validate_rar_members(self, members: Sequence[object], rar_path: Path) -> None:
         """Validate RAR metadata before any member is written to disk."""
         if len(members) > self.max_zip_entries:
             raise ValueError(
@@ -197,14 +217,56 @@ class MangaExtractor:
                     fields[key] = value
             if "Path" not in fields or "Size" not in fields:
                 continue
-            members.append(
-                type("SevenZipMember", (), {
-                    "filename": fields["Path"],
-                    "file_size": int(fields["Size"]),
-                    "is_symlink": lambda self, symlink="l" in fields.get("Attributes", "").lower(): symlink,
-                })()
-            )
+            members.append(_ListedRarMember(
+                fields["Path"],
+                int(fields["Size"] or 0),
+                "l" in fields.get("Attributes", "").lower(),
+            ))
 
+        self._validate_rar_members(members, rar_path)
+
+    def _validate_unrar_listing(self, unrar: str, rar_path: Path) -> None:
+        """Validate an UnRAR technical listing before running extraction."""
+        res = subprocess.run(
+            [unrar, 'vt', '-p-', '-cfg-', '-c-', str(rar_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(f"Failed to inspect RAR archive {rar_path} with UnRAR: {detail}")
+
+        members = []
+        invalid_listing = f"Unrecognized UnRAR technical listing for {rar_path}."
+        for block in re.split(r"\n[ \t]*\n", res.stdout.strip()):
+            lines = block.split("\n")
+            first = lines[0].lstrip()
+            if not first or first.startswith(("UNRAR ", "Archive: ")):
+                continue
+            if not first.startswith("Name: "):
+                raise RuntimeError(invalid_listing)
+
+            fields = {}
+            for line in lines:
+                key, separator, value = line.lstrip().partition(": ")
+                if not separator or key in fields:
+                    raise RuntimeError(invalid_listing)
+                fields[key] = value
+            name, kind = fields.get("Name"), fields.get("Type")
+            if not name or not kind:
+                raise RuntimeError(invalid_listing)
+            if kind not in {"File", "Directory"}:
+                # Hard links and other redirections are also rejected by the member guard.
+                members.append(_ListedRarMember(name, 0, linked=True))
+                continue
+            size = fields.get("Size", "0" if kind == "Directory" else "")
+            if not size.isascii() or not size.isdecimal():
+                raise RuntimeError(invalid_listing)
+            members.append(_ListedRarMember(name, int(size)))
+
+        if not members:
+            raise RuntimeError(invalid_listing)
         self._validate_rar_members(members, rar_path)
 
     def cleanup(self, path: Optional[Path] = None) -> None:
