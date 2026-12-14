@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Callable, Iterator, Optional
+from typing import Callable, Dict, Iterator, Optional
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
@@ -24,6 +24,18 @@ _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 _OUTPUT_SUFFIXES = {".epub", ".cbz", ".kfx"}
 _LOCK_STALE_SECONDS = 15 * 60
 _HELD_LOCKS = threading.local()
+_PROCESS_LOCKS: Dict[str, threading.RLock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+
+def _get_process_lock(lock_key: str) -> threading.RLock:
+    """Return a re-entrant in-process lock for a manifest lock path."""
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROCESS_LOCKS[lock_key] = lock
+        return lock
 
 
 class ResumeError(RuntimeError):
@@ -188,61 +200,66 @@ class ResumeManifest:
     def locked(self) -> Iterator[None]:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock_key = str(self.lock_path.resolve())
-        held = getattr(_HELD_LOCKS, "paths", set())
-        if lock_key in held:
-            self.data = self._load()
-            yield
-            return
-        now = time.time()
-        if self.lock_path.exists():
+        process_lock = _get_process_lock(lock_key)
+        process_lock.acquire()
+        try:
+            held = getattr(_HELD_LOCKS, "paths", set())
+            if lock_key in held:
+                self.data = self._load()
+                yield
+                return
+            now = time.time()
+            if self.lock_path.exists():
+                try:
+                    stale = now - self.lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
+                except OSError:
+                    stale = False
+                if stale:
+                    # Stale recovery is conservative: rename the observed lock before retrying.
+                    stale_path = self.lock_path.with_name(f"resume.stale-{int(now)}.lock")
+                    try:
+                        os.replace(self.lock_path, stale_path)
+                    except OSError:
+                        pass
             try:
-                stale = now - self.lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
-            except OSError:
-                stale = False
-            if stale:
-                # Stale recovery is conservative: rename the observed lock before retrying.
-                stale_path = self.lock_path.with_name(f"resume.stale-{int(now)}.lock")
-                try:
-                    os.replace(self.lock_path, stale_path)
-                except OSError:
-                    pass
-        try:
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            raise ResumeError(f"Another Kira process owns {self.lock_path}; no output was changed") from exc
-        with os.fdopen(fd, "w", encoding="utf-8") as lock:
-            json.dump({"host": socket.gethostname(), "pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, lock)
-            lock.flush()
-            os.fsync(lock.fileno())
-        held = set(held)
-        held.add(lock_key)
-        _HELD_LOCKS.paths = held
-        heartbeat_stop = threading.Event()
-
-        def refresh_heartbeat() -> None:
-            while not heartbeat_stop.wait(30):
-                try:
-                    os.utime(self.lock_path, None)
-                except OSError:
-                    # The mounted Drive is best-effort; a failed refresh never changes output state.
-                    pass
-
-        heartbeat = threading.Thread(target=refresh_heartbeat, daemon=True)
-        heartbeat.start()
-        try:
-            # Reload after acquiring the lock so this instance cannot overwrite a newer snapshot.
-            self.data = self._load()
-            yield
-        finally:
-            heartbeat_stop.set()
-            heartbeat.join(timeout=1)
-            held = set(getattr(_HELD_LOCKS, "paths", set()))
-            held.discard(lock_key)
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError as exc:
+                raise ResumeError(f"Another Kira process owns {self.lock_path}; no output was changed") from exc
+            with os.fdopen(fd, "w", encoding="utf-8") as lock:
+                json.dump({"host": socket.gethostname(), "pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, lock)
+                lock.flush()
+                os.fsync(lock.fileno())
+            held = set(held)
+            held.add(lock_key)
             _HELD_LOCKS.paths = held
+            heartbeat_stop = threading.Event()
+
+            def refresh_heartbeat() -> None:
+                while not heartbeat_stop.wait(30):
+                    try:
+                        os.utime(self.lock_path, None)
+                    except OSError:
+                        # The mounted Drive is best-effort; a failed refresh never changes output state.
+                        pass
+
+            heartbeat = threading.Thread(target=refresh_heartbeat, daemon=True)
+            heartbeat.start()
             try:
-                self.lock_path.unlink()
-            except FileNotFoundError:
-                pass
+                # Reload after acquiring the lock so this instance cannot overwrite a newer snapshot.
+                self.data = self._load()
+                yield
+            finally:
+                heartbeat_stop.set()
+                heartbeat.join(timeout=1)
+                held = set(getattr(_HELD_LOCKS, "paths", set()))
+                held.discard(lock_key)
+                _HELD_LOCKS.paths = held
+                try:
+                    self.lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            process_lock.release()
 
     def set_batch(self, batch: dict) -> None:
         with self.locked():
@@ -360,44 +377,50 @@ class ResumeManifest:
             self.save_item(item_id, record)
             if interrupt_hook:
                 interrupt_hook("after_running")
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            result = process(stage_dir)
-            if interrupt_hook:
-                interrupt_hook("after_processing")
 
-            candidates = [
-                path for path in stage_dir.rglob("*")
-                if path.is_file() and path.suffix.lower() in _OUTPUT_SUFFIXES
-            ]
-            if not candidates:
-                raise ResumeError(f"Processing {label} produced no final artifacts")
-            primary_path = Path(str(result["output"])).resolve()
-            if primary_path not in [path.resolve() for path in candidates]:
-                raise ResumeError(f"Pipeline primary output was not found in staging: {primary_path}")
+        # Execute extraction/upscale/conversion outside the manifest lock so sibling
+        # volumes can process in parallel while checkpointing safely.
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        result = process(stage_dir)
+        if interrupt_hook:
+            interrupt_hook("after_processing")
 
-            artifacts = []
-            for candidate in sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix()):
-                pages = int(result.get("pages", 0)) if candidate.resolve() == primary_path else None
-                metadata = validate_artifact(candidate, pages)
-                relative = candidate.relative_to(stage_dir)
-                target = self.output_dir / relative
-                artifacts.append({
-                    "path": str(target),
-                    "size": metadata["size"],
-                    "sha256": metadata["sha256"],
-                    "format": metadata["format"],
-                    "kind": "primary" if candidate.resolve() == primary_path else "auxiliary",
-                    "pages": pages,
-                })
-            final_primary = next(item for item in artifacts if item["kind"] == "primary")
-            effective_format = Path(final_primary["path"]).suffix.lower().lstrip(".").upper()
-            requested_format = str(result.get("requested_format", effective_format)).upper()
-            is_fallback = effective_format != requested_format
-            if requested_format in {"AZW3", "MOBI"}:
-                requested_format = "EPUB"
-                is_fallback = effective_format != "EPUB"
-            if requested_format in {"EPUB", "KFX"} and effective_format == "CBZ":
-                is_fallback = True
+        candidates = [
+            path for path in stage_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in _OUTPUT_SUFFIXES
+        ]
+        if not candidates:
+            raise ResumeError(f"Processing {label} produced no final artifacts")
+        primary_path = Path(str(result["output"])).resolve()
+        if primary_path not in [path.resolve() for path in candidates]:
+            raise ResumeError(f"Pipeline primary output was not found in staging: {primary_path}")
+
+        sorted_candidates = sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix())
+        artifacts = []
+        for candidate in sorted_candidates:
+            pages = int(result.get("pages", 0)) if candidate.resolve() == primary_path else None
+            metadata = validate_artifact(candidate, pages)
+            relative = candidate.relative_to(stage_dir)
+            target = self.output_dir / relative
+            artifacts.append({
+                "path": str(target),
+                "size": metadata["size"],
+                "sha256": metadata["sha256"],
+                "format": metadata["format"],
+                "kind": "primary" if candidate.resolve() == primary_path else "auxiliary",
+                "pages": pages,
+            })
+        final_primary = next(item for item in artifacts if item["kind"] == "primary")
+        effective_format = Path(final_primary["path"]).suffix.lower().lstrip(".").upper()
+        requested_format = str(result.get("requested_format", effective_format)).upper()
+        is_fallback = effective_format != requested_format
+        if requested_format in {"AZW3", "MOBI"}:
+            requested_format = "EPUB"
+            is_fallback = effective_format != "EPUB"
+        if requested_format in {"EPUB", "KFX"} and effective_format == "CBZ":
+            is_fallback = True
+
+        with self.locked():
             record.update({
                 "status": "publishing",
                 "artifacts": artifacts,
@@ -411,7 +434,7 @@ class ResumeManifest:
             if interrupt_hook:
                 interrupt_hook("after_manifest_publishing")
 
-            for candidate, artifact in zip(sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix()), artifacts):
+            for candidate, artifact in zip(sorted_candidates, artifacts):
                 target = Path(artifact["path"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():

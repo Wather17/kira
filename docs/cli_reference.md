@@ -35,7 +35,7 @@ kira process [OPÇÕES]
 | `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`) ou pasta contendo volumes/capítulos. |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de destino para os e-books gerados. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA (`RealESRGAN_x4plus_anime_6B`, `realesr-animevideov3`, `RealESRGAN_x4plus`). |
-| `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` desativa. |
+| `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` usa o preset recomendado da GPU detectada (`detect_gpu_profile()`). |
 | `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). Os aliases `KPW3` e `K345` são aceitos por compatibilidade. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato do arquivo final (`EPUB`, `CBZ`, `KFX`). `AZW3`/`MOBI` são mapeados para EPUB com aviso (requisito do Send to Kindle). |
 | `--grayscale / --color` | `FLAG` | `False` | Converte as páginas para tons de cinza depois do upscale. O padrão preserva a cor. |
@@ -56,6 +56,11 @@ kira process [OPÇÕES]
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
 | `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
+| `--parallel-volumes` | `auto \| INT >= 1` | `1` | Número de volumes processados em paralelo (`auto` resolve conforme o perfil da GPU detectada). |
+| `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Máximo de volumes rodando upscale na GPU simultaneamente (`auto` usa o perfil da GPU; `1` habilita overlap GPU×CPU puro). |
+| `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco para reduzir a concorrência sob pressão e retomar após cooldown. |
+| `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada que dispara redução de slots concorrentes (`0 < low < high < 100`). |
+| `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
 | `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale das páginas. |
 | `-v, --verbose` | `FLAG` | `False` | Exibe logs adicionais, incluindo mensagens dos blocos do Real-ESRGAN. |
 
@@ -82,6 +87,12 @@ kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode chunks 
 # Processar capítulos individualmente ou concatenados em um livro único sem auto-merge
 kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_chapters
 kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_single
+
+# Paralelismo híbrido automático conforme a GPU detectada (com governador adaptativo de VRAM)
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --parallel-volumes auto --gpu-concurrency auto
+
+# Overlap GPU×CPU puro (2 volumes em andamento, 1 na GPU e 1 em KCC/Canvas) com retomada segura
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --parallel-volumes 2 --gpu-concurrency 1 --resume --zip-batch
 ```
 
 Em HQ, o EPUB guarda imagens de `1608×2172` pixels e declara `1072×1448`
@@ -125,6 +136,11 @@ kira colab-run [OPÇÕES]
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
 | `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
+| `--parallel-volumes` | `auto \| INT >= 1` | `auto` | Volumes em paralelo na VM Colab (`auto` resolve conforme T4/L4/A100). |
+| `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Slots simultâneos de upscale GPU (`auto` usa 1 na T4 e 2 na L4/A100). |
+| `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco na execução remota. |
+| `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada para throttling de concorrência. |
+| `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
 
 ### Exemplos de Uso
 ```bash

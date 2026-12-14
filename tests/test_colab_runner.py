@@ -126,6 +126,42 @@ def test_remote_script_forwards_auto_merge_controls():
     assert "--allow-estimated-fallback" in process
 
 
+def test_remote_script_forwards_parallel_and_vram_controls():
+    script = _build_remote_script_code(
+        input_path="MyDrive/Manga_Inputs",
+        output_dir="MyDrive/Kindle_Outputs",
+        model="RealESRGAN_x4plus_anime_6B",
+        profile="K11",
+        output_format="EPUB",
+        tile=600,
+        workers=2,
+        parallel_volumes=3,
+        gpu_concurrency=2,
+        adaptive_vram=False,
+        vram_high_watermark=85.0,
+        vram_low_watermark=55.0,
+    )
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    process = run.call_args.args[0]
+    assert process[process.index("--parallel-volumes") + 1] == "3"
+    assert process[process.index("--gpu-concurrency") + 1] == "2"
+    assert "--no-adaptive-vram" in process
+    assert process[process.index("--vram-high-watermark") + 1] == "85.0"
+    assert process[process.index("--vram-low-watermark") + 1] == "55.0"
+
+    with pytest.raises(ValueError, match="parallel_volumes"):
+        _build_remote_script_code(
+            "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
+            parallel_volumes=0,
+        )
+    with pytest.raises(ValueError, match="VRAM watermarks"):
+        run_pipeline_on_colab(
+            "Manga", "Out", vram_low_watermark=85.0, vram_high_watermark=80.0,
+        )
+
+
 def test_remote_script_resolves_mydrive_variants():
     script = _build_remote_script_code(
         input_path="MyDrive/Manga",

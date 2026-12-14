@@ -61,6 +61,15 @@ Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **C
 - `Chapters_Per_Volume`, `Allow_Estimated_Fallback` e `Volume_Mapping_File`: permitem controlar blocos fixos, estimativa por metadados ou arquivo JSON/YAML no Drive.
 - Se qualquer item falhar (inclusive falha de auto-merge com 0 volumes), a célula interrompe com `RuntimeError` listando os erros em vez de reportar sucesso.
 
+Na seção **Paralelismo de Volumes e Governador de VRAM** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
+- `Parallel_Volumes = "auto"` e `GPU_Concurrency = "auto"` detectam a GPU do runtime automaticamente:
+  - **T4 (16 GB)**: `2` volumes em paralelo / `1` slot GPU (overlap GPU×CPU puro — enquanto o Volume 1 converte no KCC/Canvas/CBZ na CPU, o Volume 2 já inicia o upscale na GPU).
+  - **L4 (24 GB)**: `2` volumes em paralelo / `2` slots GPU com instâncias isoladas de `RealESRGANer` + overlap GPU×CPU.
+  - **A100 (40–80 GB)**: `3` volumes em paralelo / `2` slots GPU + overlap GPU×CPU.
+  - **GPU < 12 GB ou CPU**: `1` volume / `1` slot (sequencial seguro).
+- `Adaptive_VRAM_Governor = True` com `VRAM_High_Watermark_Pct = 80` e `VRAM_Low_Watermark_Pct = 60` monitora VRAM, RAM e espaço livre em disco: sob pressão (ou evento de `CUDA OOM`), reduz a concorrência até `1` (sem deadlock) e retoma gradualmente apenas abaixo do limiar baixo após cooldown.
+- `Resume_Progress` e `Create_Batch_Zip` são totalmente compatíveis com execução paralela de volumes: o manifesto usa trava em processo para serializar apenas leitura/commit curto por volume e gera o ZIP final somente depois que todos os volumes terminam. O diretório temporário de cada volume é limpo imediatamente ao concluir no `finally`.
+
 ---
 
 ## Modo 3: Servidor MCP do Google Colab no Antigravity IDE
