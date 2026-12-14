@@ -92,6 +92,16 @@ def test_remote_script_passes_resume_flag_only_when_enabled():
     assert "command.append('--resume')" in script
 
 
+def test_remote_script_forwards_remote_drive_confirmation():
+    script = _build_remote_script_code(
+        input_path="Manga_Inputs", output_dir="Kindle_Outputs",
+        model="RealESRGAN_x4plus_anime_6B", profile="K11", output_format="EPUB",
+        tile=600, workers=2, confirm_drive=True,
+    )
+    assert "confirm_drive = True" in script
+    assert "command.append('--confirm-drive')" in script
+
+
 def test_remote_script_passes_zip_batch_flag_only_when_enabled():
     script = _build_remote_script_code(
         input_path="Manga_Inputs", output_dir="Kindle_Outputs",

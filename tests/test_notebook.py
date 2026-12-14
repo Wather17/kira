@@ -81,7 +81,9 @@ def test_notebook_configuration_matches_cli_choices():
     assert "Canvas_Top_Margin = 2.0" in source
     assert "Canvas_Bottom_Margin = 2.0" in source
     assert "AZW3" in source and "MOBI" in source
-    assert "resume=Resume_Progress" in source
+    assert "Confirm_Drive_Persistence = False" in source
+    assert "remote_verifier=GoogleDriveVerifier() if Confirm_Drive_Persistence else None" in source
+    assert "resume=Resume_Progress or Confirm_Drive_Persistence" in source
     assert "zip_batch=Create_Batch_Zip" in source
     assert 'Auto_Merge_Mode = "official" #@param ["official", "chunks", "off_chapters", "off_single"]' in source
     assert "auto_merge_mode=Auto_Merge_Mode" in source

@@ -75,6 +75,21 @@ def test_process_resume_flag_is_passed_to_pipeline(tmp_path: Path):
     assert pipeline.return_value.process_item.call_args.kwargs["resume"] is True
 
 
+def test_confirm_drive_enables_resume_and_injects_remote_verifier(tmp_path: Path):
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"), \
+            patch("kira.drive_confirmation.GoogleDriveVerifier") as verifier:
+        pipeline.return_value.process_item.return_value = {"title": "manga"}
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"), "--confirm-drive",
+        ])
+
+    assert result.exit_code == 0, result.output
+    assert pipeline.call_args.kwargs["remote_verifier"] is verifier.return_value
+    assert pipeline.return_value.process_item.call_args.kwargs["resume"] is True
+
+
 def test_process_resume_conflict_is_a_click_error(tmp_path: Path):
     from kira.resume import ResumeError
 

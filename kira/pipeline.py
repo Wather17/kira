@@ -170,6 +170,7 @@ class MangaPipeline:
         size_guard_mode: str = "auto",
         max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
         write_report: bool = True,
+        remote_verifier: Optional[Any] = None,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -247,6 +248,7 @@ class MangaPipeline:
         self.auto_merge_mode = auto_merge_mode
         self.strict_chapters = strict_chapters
         self.write_report = write_report
+        self.remote_verifier = remote_verifier
         self.last_report_path: Optional[Path] = None
         self.size_guard = SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         self.volume_mapping = volume_mapping
@@ -791,7 +793,43 @@ class MangaPipeline:
                     stage_dir=stage_dir,
                     process=run_staged,
                     interrupt_hook=self._resume_interrupt_hook,
+                    require_remote_confirmation=self.remote_verifier is not None,
                 )
+                if self.remote_verifier is not None:
+                    current = store.get_item(item_id)
+                    if current:
+                        try:
+                            evidence = self.remote_verifier.confirm_unit(out_dir, item_id, current)
+                            if not current.get("remote_confirmation"):
+                                with store.locked():
+                                    prepared = store.get_item(item_id)
+                                    if prepared is None or prepared.get("input") != fingerprint:
+                                        raise RuntimeError(f"Drive checkpoint identity changed during confirmation: {label}")
+                                    prepared["remote_confirmation"] = evidence
+                                    store.save_item(item_id, prepared)
+                            self.remote_verifier.confirm_unit(
+                                out_dir, item_id, store.get_item(item_id)
+                            )
+                        except Exception as exc:
+                            with store.locked():
+                                pending = store.get_item(item_id)
+                                if pending and pending.get("status") in {"completed", "completed_fallback", "remote_pending"}:
+                                    pending["remote_error"] = str(exc)
+                                    store.save_item(item_id, pending)
+                            raise RuntimeError(
+                                f"Drive has not confirmed volume {label}; checkpoint remains pending: {exc}"
+                            ) from exc
+                        with store.locked():
+                            confirmed = store.get_item(item_id)
+                            if confirmed is None or confirmed.get("input") != fingerprint:
+                                raise RuntimeError(f"Drive checkpoint identity changed during confirmation: {label}")
+                            confirmed.pop("remote_error", None)
+                            confirmed["status"] = (
+                                "completed_fallback" if confirmed.get("fallback") else "completed"
+                            )
+                            store.save_item(item_id, confirmed)
+                        if self._resume_interrupt_hook:
+                            self._resume_interrupt_hook("after_completed")
                 if _allow_bundle_expansion:
                     self._record_item_results([stat])
                 return stat
@@ -1288,6 +1326,8 @@ class MangaPipeline:
                     raise ResumeError(f"Batch is incomplete or contains an incompatible fallback: {unit.get('label', item_id)}")
                 if record.get("fallback") or record.get("effective_format") != record.get("requested_format"):
                     raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
+                if self.remote_verifier is not None and not record.get("remote_confirmation"):
+                    raise ResumeError(f"Batch volume lacks remote Drive confirmation: {unit.get('label', item_id)}")
                 primary = [artifact for artifact in record.get("artifacts", []) if artifact.get("kind") == "primary"]
                 predicted_parts = (record.get("result") or {}).get("output_parts") or []
                 expected_count = len(predicted_parts) or 1

@@ -479,3 +479,42 @@ def test_concurrent_execution_preserves_the_first_completed_checkpoint(tmp_path,
     assert reloaded.get_item(unit_id) == checkpoint
     assert reloaded.can_skip(label, fingerprint, "initial-config")
     assert Path(result["output"]).read_bytes() == published
+
+
+def test_remote_confirmation_is_required_before_success_and_retried_without_reprocessing(tmp_path):
+    source = _make_input(tmp_path, "Remote")
+    output = tmp_path / "drive-output"
+    pipeline, calls = _pipeline()
+
+    class Verifier:
+        def __init__(self):
+            self.attempts = 0
+
+        def confirm_unit(self, output_dir, item_id, record):
+            assert not (Path(output_dir) / ".kira" / "resume.lock").exists()
+            assert record["status"] == "remote_pending"
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("simulated remote timeout")
+            return [{"id": "drive-file-id", "path": "Remote.cbz", "sha256": "synthetic"}]
+
+    verifier = Verifier()
+    pipeline.remote_verifier = verifier
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        pipeline.process_item(source, output, resume=True)
+
+    first_manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    item_id = next(iter(first_manifest["items"]))
+    assert first_manifest["items"][item_id]["status"] == "remote_pending"
+    assert "remote_confirmation" not in first_manifest["items"][item_id]
+    assert calls["upscale"] == 1
+
+    result = pipeline.process_item(source, output, resume=True)
+
+    final_manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    record = final_manifest["items"][item_id]
+    assert result["resume_state"] == "skipped"
+    assert calls["upscale"] == 1
+    assert verifier.attempts == 3
+    assert record["remote_confirmation"][0]["id"] == "drive-file-id"
+    assert "remote_error" not in record

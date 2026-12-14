@@ -60,6 +60,7 @@ kira process [OPÇÕES]
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
+| `--confirm-drive / --no-confirm-drive` | `FLAG` | `False` | Exigir confirmação independente pela API do Google Drive antes de concluir cada item. Implica `--resume`; instale `kira-manga[drive]`, use credenciais Google com leitura do Drive e destino dentro de `MyDrive`. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
 | `--parallel-volumes` | `auto \| INT >= 1` | `1` | Número de volumes processados em paralelo (`auto` resolve conforme o perfil da GPU detectada). |
 | `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Máximo de volumes rodando upscale na GPU simultaneamente (`auto` usa o perfil da GPU; `1` habilita overlap GPU×CPU puro). |
@@ -81,6 +82,9 @@ kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" -p KS -m RealESRGAN_x4plu
 
 # Persistir progresso para retomar um lote na próxima sessão/runtime
 kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --resume
+
+# Só concluir cada volume depois de a API do Drive confirmar seus arquivos e o manifesto
+kira process -i "MyDrive/Manga_Inputs" -o "MyDrive/Kindle_Outputs" --confirm-drive --parallel-volumes 2
 
 # Criar ZIP final apenas depois que todos os livros do lote estiverem válidos
 kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --zip-batch
@@ -165,6 +169,7 @@ kira colab-run [OPÇÕES]
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
+| `--confirm-drive / --no-confirm-drive` | `FLAG` | `False` | Exigir confirmação pela API do Drive por volume antes de concluí-lo; implica retomada, instala as dependências de API na VM e usa as credenciais Google do runtime. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
 | `--parallel-volumes` | `auto \| INT >= 1` | `auto` | Volumes em paralelo na VM Colab (`auto` resolve conforme T4/L4/A100). |
 | `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Slots simultâneos de upscale GPU (`auto` usa 1 na T4 e 2 na L4/A100). |
@@ -185,6 +190,9 @@ kira colab-run -i "Manga_Inputs/Vinland_Saga" -o "Kindle_Outputs" --gpu A100 -p 
 
 # Retomar volumes pelo manifesto no Drive e empacotar os livros separados
 kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --zip-batch
+
+# Confirmar arquivos e manifesto remotamente a cada volume, mantendo paralelismo
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --confirm-drive --parallel-volumes 2
 ```
 
 ---
