@@ -226,22 +226,50 @@ def info():
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output directory to save merged Volume CBZ files.")
 @click.option("-t", "--title", default=None, type=str, help="Manga title (optional - auto-detected if not provided).")
 @click.option("-m", "--mapping", default=None, type=str, help="Path to custom YAML/JSON chapter mapping file.")
-def merge_volumes(input_dir: str, output_dir: str, title: Optional[str], mapping: Optional[str]):
+@click.option("--mode", default="official", show_default=True, type=click.Choice(["official", "chunks"]), help="Volume grouping mode: official division or fixed chapter chunks.")
+@click.option("--chapters-per-volume", default=0, show_default=True, type=int, help="Chapters per volume in chunks mode (or fallback when official division is unavailable).")
+@click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
+def merge_volumes(
+    input_dir: str,
+    output_dir: str,
+    title: Optional[str],
+    mapping: Optional[str],
+    mode: str,
+    chapters_per_volume: int,
+    allow_estimated_fallback: bool,
+):
 
     """Merge individual chapter CBZ files or folders into official Volume archives."""
     from kira.merger import VolumeMerger
     console.print(Panel.fit("[bold green]Kira Manga Volume Merger[/bold green]", border_style="green"))
 
+    if chapters_per_volume < 0:
+        raise click.ClickException("--chapters-per-volume must be >= 0.")
+    if mode == "chunks" and chapters_per_volume <= 0:
+        raise click.ClickException("--chapters-per-volume must be > 0 when --mode chunks is used.")
+    if mode == "chunks" and mapping is not None:
+        raise click.ClickException("--mapping cannot be combined with --mode chunks.")
+
     inp = resolve_google_drive_path(input_dir)
     out = resolve_google_drive_path(output_dir)
 
     merger = VolumeMerger(manga_title=title)
-    merged_files = merger.merge_all_volumes(inp, out, mapping=mapping)
+    try:
+        merged_files = merger.merge_all_volumes(
+            inp,
+            out,
+            mapping=mapping,
+            mode=mode,
+            chapters_per_volume=chapters_per_volume,
+            allow_estimated_fallback=allow_estimated_fallback,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     if not merged_files:
         raise click.ClickException(
-            "No volumes were created. MangaDex did not provide a reliable mapping; "
-            "pass a custom JSON/YAML mapping with --mapping."
+            "No volumes were created. No reliable official mapping was found; "
+            "pass --mapping, use --mode chunks --chapters-per-volume N, or --allow-estimated-fallback."
         )
 
     console.print(f"\n[bold green]Successfully created {len(merged_files)} Volume CBZ files in {out}[/bold green]")
