@@ -13,6 +13,7 @@ BOOTSTRAP_MARKERS = ("apt-get", "KIRA_ROOT", "pip", "git")
 
 ALL_NOTEBOOK_PARAMETERS = (
     "Manga_Input_Folder",
+    "Manga_Selection",
     "Kindle_Output_Folder",
     "Kindle_Device",
     "Output_Format",
@@ -99,7 +100,7 @@ def test_notebook_has_one_canonical_pipeline_configuration():
     assert len(config_cells) == 1
     source = config_cells[0]
     assert source.count("process_directory(") == 1
-    assert len(ALL_NOTEBOOK_PARAMETERS) == 36
+    assert len(ALL_NOTEBOOK_PARAMETERS) == 37
     for parameter in ALL_NOTEBOOK_PARAMETERS:
         assert parameter in source
 
@@ -188,8 +189,50 @@ def test_notebook_dry_run_branches_before_processing():
     assert 'Dry_Run = False #@param {type:"boolean"}' in source
     assert 'Strict_Chapters = False #@param {type:"boolean"}' in source
     assert "strict_chapters=Strict_Chapters" in source
-    assert "if Dry_Run:\n    plan = pipeline.plan_batch(" in source
-    assert "else:\n    results = pipeline.process_directory(" in source
+    assert "if Dry_Run:\n    plan = pipeline.plan_batch(\n" in source
+    assert 'selected_items=Manga_Selection' in source
+    assert "Entradas exatas do lote" in source
+    assert "else:\n    if Manga_Selection.strip():" in source
+    assert "selected_items=Manga_Selection" in source
+
+
+def test_notebook_exposes_exact_optional_manga_selection():
+    source = _config_cells()[0]
+    assert 'Manga_Selection = "" #@param' in source
+    assert "lista JSON" in source
+    assert "Vazio processa como antes" in source
+    assert "pasta exclusiva e estável por runtime" in source
+
+
+def test_notebook_dry_run_selects_exact_synthetic_title_on_cpu(tmp_path, capsys):
+    from PIL import Image
+
+    inputs = tmp_path / "inputs"
+    for title in ("Alpha", "Alpha Plus"):
+        folder = inputs / title
+        folder.mkdir(parents=True)
+        Image.new("RGB", (8, 8), "white").save(folder / "001.png")
+
+    source = _config_cells()[0]
+    source = source.replace(
+        'Manga_Input_Folder = "MyDrive/Manga_Inputs"',
+        f'Manga_Input_Folder = "{inputs}"',
+    )
+    source = source.replace('Manga_Selection = ""', 'Manga_Selection = \'["Alpha"]\'')
+    source = source.replace(
+        'Kindle_Output_Folder = "MyDrive/Kindle_Outputs"',
+        f'Kindle_Output_Folder = "{tmp_path / "output"}"',
+    )
+    source = source.replace('Auto_Merge_Mode = "official"', 'Auto_Merge_Mode = "off_chapters"')
+    source = source.replace('Dry_Run = False', 'Dry_Run = True')
+    source = source.replace('pipeline = MangaPipeline(\n', 'pipeline = MangaPipeline(\n    device="cpu",\n')
+
+    exec(compile(source, "Kira_Manga_Pipeline.ipynb#Passo3", "exec"), {})
+    output = capsys.readouterr().out
+
+    assert "Entradas exatas do lote: Alpha" in output
+    assert "Alpha Plus" not in output
+    assert not (tmp_path / "output").exists()
 
 
 def test_notebook_exposes_epub_size_guard():
