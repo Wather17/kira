@@ -80,7 +80,8 @@ def resolve_remote_path(path_str):
     p = Path(path_str).expanduser()
     colab_drive_root = Path('/content/drive/MyDrive')
     s = str(p)
-    if s.startswith('/content/drive/MyDrive'):
+    drive_prefix = str(colab_drive_root) + os.sep
+    if s == str(colab_drive_root) or s.startswith(drive_prefix):
         return p
     elif s.startswith('MyDrive/'):
         return colab_drive_root / s[len('MyDrive/'):]
@@ -89,8 +90,7 @@ def resolve_remote_path(path_str):
     elif s.startswith('drive/MyDrive/'):
         return colab_drive_root / s[len('drive/MyDrive/'):]
     elif not p.is_absolute():
-        if colab_drive_root.exists():
-            return colab_drive_root / p
+        return colab_drive_root / p
     return p.resolve()
 
 # Mount Google Drive if not already mounted
@@ -100,7 +100,10 @@ if not os.path.exists('/content/drive/MyDrive'):
         from google.colab import drive
         drive.mount('/content/drive')
     except Exception as e:
-        print(f'[Remote Colab Worker] Note: {{e}}')
+        raise RuntimeError(f'Google Drive mount failed; refusing to write to a local fallback: {{e}}') from e
+
+if not os.path.ismount('/content/drive'):
+    raise RuntimeError('Google Drive is not mounted at /content/drive; refusing to process into a local fallback.')
 
 print('[Remote Colab Worker] Installing system packages & latest Kira...')
 for system_command in {COLAB_SYSTEM_COMMANDS!r}:
