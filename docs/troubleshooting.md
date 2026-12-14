@@ -84,3 +84,13 @@ Todos os testes devem passar no ambiente configurado. A contagem exibida pelo
 Pytest é intencionalmente variável, pois novos casos são adicionados ao longo
 do desenvolvimento. O mesmo comando é executado pelo workflow do GitHub
 Actions em pushes e pull requests para `main`.
+
+---
+
+## 6. Falha ao baixar pesos ou salvar páginas do upscale
+
+Se o download dos pesos do Real-ESRGAN for interrompido, execute o mesmo
+comando novamente. O arquivo só entra no cache depois que o download termina.
+
+Se o Kira exibir `Failed to write upscaled image to ...`, confira o espaço
+em disco e a permissão de gravação no caminho informado antes de tentar de novo.
