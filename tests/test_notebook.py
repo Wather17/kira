@@ -57,6 +57,11 @@ def test_notebook_has_one_canonical_pipeline_configuration():
         "Chapters_Per_Volume",
         "Allow_Estimated_Fallback",
         "Volume_Mapping_File",
+        "Parallel_Volumes",
+        "GPU_Concurrency",
+        "Adaptive_VRAM_Governor",
+        "VRAM_High_Watermark_Pct",
+        "VRAM_Low_Watermark_Pct",
     ):
         assert parameter in source
 
@@ -82,6 +87,16 @@ def test_notebook_configuration_matches_cli_choices():
     assert "auto_merge_mode=Auto_Merge_Mode" in source
     assert "chapters_per_volume=Chapters_Per_Volume" in source
     assert "allow_estimated_fallback=Allow_Estimated_Fallback" in source
+    assert 'Parallel_Volumes = "auto" #@param ["auto", "1", "2", "3", "4"]' in source
+    assert 'GPU_Concurrency = "auto" #@param ["auto", "1", "2", "3"]' in source
+    assert 'Adaptive_VRAM_Governor = True #@param {type:"boolean"}' in source
+    assert 'VRAM_High_Watermark_Pct = 80 #@param {type:"integer"}' in source
+    assert 'VRAM_Low_Watermark_Pct = 60 #@param {type:"integer"}' in source
+    assert "parallel_volumes=Parallel_Volumes" in source
+    assert "gpu_concurrency=GPU_Concurrency" in source
+    assert "adaptive_vram=Adaptive_VRAM_Governor" in source
+    assert "vram_high_watermark=float(VRAM_High_Watermark_Pct)" in source
+    assert "vram_low_watermark=float(VRAM_Low_Watermark_Pct)" in source
     assert "pipeline.last_failures" in source
     assert "raise RuntimeError" in source
 

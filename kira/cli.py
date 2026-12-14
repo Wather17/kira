@@ -8,7 +8,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
-from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES
+from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES, parse_concurrency_option
+from kira.resources import GovernorConfig
 from kira.converter import KINDLE_PROFILES, PROFILE_ALIASES, KindleConverter
 from kira.upscaler import MODEL_URLS, MangaUpscaler
 from kira.utils import is_colab, resolve_google_drive_path
@@ -59,6 +60,11 @@ def cli():
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
+@click.option("--parallel-volumes", default="1", show_default=True, type=str, help="Number of volumes to process concurrently ('auto' detects GPU profile, or integer >= 1).")
+@click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
+@click.option("--adaptive-vram/--no-adaptive-vram", default=True, show_default=True, help="Enable adaptive VRAM/RAM/disk governor to throttle concurrency under pressure.")
+@click.option("--vram-high-watermark", default=80.0, show_default=True, type=float, help="VRAM usage percentage threshold to throttle GPU concurrency.")
+@click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Show verbose output (including Real-ESRGAN tile logs).")
 def process(
@@ -86,6 +92,11 @@ def process(
     allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
+    parallel_volumes: str,
+    gpu_concurrency: str,
+    adaptive_vram: bool,
+    vram_high_watermark: float,
+    vram_low_watermark: float,
     workers: int,
     verbose: bool
 ):
@@ -116,6 +127,18 @@ def process(
         raise click.ClickException("--canvas currently requires --format EPUB")
 
     try:
+        parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
+        parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
+        GovernorConfig(
+            enabled=adaptive_vram,
+            max_concurrency=1,
+            high_vram_pct=vram_high_watermark,
+            low_vram_pct=vram_low_watermark,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    try:
         pipeline = MangaPipeline(
             model_name=model,
             tile=tile,
@@ -134,7 +157,12 @@ def process(
             allow_estimated_fallback=allow_estimated_fallback,
             keep_upscaled_cbz=keep_cbz,
             verbose=verbose,
-            workers=workers
+            workers=workers,
+            parallel_volumes=parsed_parallel_volumes,
+            gpu_concurrency=parsed_gpu_concurrency,
+            adaptive_vram=adaptive_vram,
+            vram_high_watermark=vram_high_watermark,
+            vram_low_watermark=vram_low_watermark,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -344,6 +372,11 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
+@click.option("--parallel-volumes", default="auto", show_default=True, type=str, help="Number of volumes to process concurrently on Colab ('auto' detects GPU profile, or integer >= 1).")
+@click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
+@click.option("--adaptive-vram/--no-adaptive-vram", default=True, show_default=True, help="Enable adaptive VRAM/RAM/disk governor on Colab.")
+@click.option("--vram-high-watermark", default=80.0, show_default=True, type=float, help="VRAM usage percentage threshold to throttle GPU concurrency.")
+@click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -368,6 +401,11 @@ def colab_run(
     allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
+    parallel_volumes: str,
+    gpu_concurrency: str,
+    adaptive_vram: bool,
+    vram_high_watermark: float,
+    vram_low_watermark: float,
 ):
     """Provision a remote Google Colab GPU instance and run the pipeline headlessly."""
     from kira.colab_runner import run_pipeline_on_colab
@@ -375,6 +413,17 @@ def colab_run(
         raise click.ClickException("--chapters-per-volume must be >= 0.")
     if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
         raise click.ClickException("--chapters-per-volume must be > 0 when --auto-merge-mode chunks is selected.")
+    try:
+        parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
+        parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
+        GovernorConfig(
+            enabled=adaptive_vram,
+            max_concurrency=1,
+            high_vram_pct=vram_high_watermark,
+            low_vram_pct=vram_low_watermark,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     try:
         CanvasConfig(
             enabled=canvas_enabled,
@@ -413,6 +462,11 @@ def colab_run(
         allow_estimated_fallback=allow_estimated_fallback,
         resume=resume,
         zip_batch=zip_batch,
+        parallel_volumes=parsed_parallel_volumes,
+        gpu_concurrency=parsed_gpu_concurrency,
+        adaptive_vram=adaptive_vram,
+        vram_high_watermark=vram_high_watermark,
+        vram_low_watermark=vram_low_watermark,
     )
     if not success:
         sys.exit(1)

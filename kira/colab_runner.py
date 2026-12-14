@@ -4,11 +4,13 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from rich.console import Console
 
 from kira.canvas import DEFAULT_CANVAS
+from kira.pipeline import parse_concurrency_option
+from kira.resources import GovernorConfig
 
 console = Console()
 
@@ -44,8 +46,21 @@ def _build_remote_script_code(
     allow_estimated_fallback: bool = False,
     resume: bool = False,
     zip_batch: bool = False,
+    parallel_volumes: Union[int, str] = "auto",
+    gpu_concurrency: Union[int, str] = "auto",
+    adaptive_vram: bool = True,
+    vram_high_watermark: float = 80.0,
+    vram_low_watermark: float = 60.0,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
+    parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
+    parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
+    GovernorConfig(
+        enabled=bool(adaptive_vram),
+        max_concurrency=1,
+        high_vram_pct=float(vram_high_watermark),
+        low_vram_pct=float(vram_low_watermark),
+    )
     return f"""
 import os, sys, subprocess
 from pathlib import Path
@@ -102,6 +117,11 @@ chapters_per_volume = {chapters_per_volume!r}
 allow_estimated_fallback = {allow_estimated_fallback!r}
 resume = {resume!r}
 zip_batch = {zip_batch!r}
+parallel_volumes = {json.dumps(str(parsed_parallel))}
+gpu_concurrency = {json.dumps(str(parsed_gpu_concurrency))}
+adaptive_vram = {bool(adaptive_vram)!r}
+vram_high_watermark = {json.dumps(float(vram_high_watermark))}
+vram_low_watermark = {json.dumps(float(vram_low_watermark))}
 
 input_resolved = resolve_remote_path(input_path)
 output_resolved = resolve_remote_path(output_dir)
@@ -122,6 +142,11 @@ try:
         '--preserve-margin', str(preserve_margin),
         '--auto-merge-mode', str(auto_merge_mode),
         '--chapters-per-volume', str(chapters_per_volume),
+        '--parallel-volumes', str(parallel_volumes),
+        '--gpu-concurrency', str(gpu_concurrency),
+        '--adaptive-vram' if adaptive_vram else '--no-adaptive-vram',
+        '--vram-high-watermark', str(vram_high_watermark),
+        '--vram-low-watermark', str(vram_low_watermark),
     ]
     if volume_mapping:
         command.extend(['--volume-mapping', str(resolve_remote_path(volume_mapping))])
@@ -176,11 +201,24 @@ def run_pipeline_on_colab(
     allow_estimated_fallback: bool = False,
     resume: bool = False,
     zip_batch: bool = False,
+    parallel_volumes: Union[int, str] = "auto",
+    gpu_concurrency: Union[int, str] = "auto",
+    adaptive_vram: bool = True,
+    vram_high_watermark: float = 80.0,
+    vram_low_watermark: float = 60.0,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
     and release the GPU compute upon completion.
     """
+    parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
+    parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
+    GovernorConfig(
+        enabled=bool(adaptive_vram),
+        max_concurrency=1,
+        high_vram_pct=float(vram_high_watermark),
+        low_vram_pct=float(vram_low_watermark),
+    )
     # Path.home() fallback supports `pip install --user` layouts without `~/.local/bin` in PATH
     colab_bin = shutil.which("colab") or str(Path.home() / ".local/bin/colab")
     if not os.path.exists(colab_bin) and not is_colab_cli_available():
@@ -226,6 +264,11 @@ def run_pipeline_on_colab(
             allow_estimated_fallback=allow_estimated_fallback,
             resume=resume,
             zip_batch=zip_batch,
+            parallel_volumes=parsed_parallel,
+            gpu_concurrency=parsed_gpu_concurrency,
+            adaptive_vram=adaptive_vram,
+            vram_high_watermark=vram_high_watermark,
+            vram_low_watermark=vram_low_watermark,
         )
 
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:

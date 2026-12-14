@@ -338,3 +338,86 @@ def test_manifest_lock_recovers_after_heartbeat_expiry(tmp_path):
         assert manifest.lock_path.exists()
     assert not manifest.lock_path.exists()
     assert list(manifest.state_dir.glob("resume.stale-*.lock"))
+
+
+def test_manifest_locked_serializes_concurrent_threads_without_resume_error(tmp_path):
+    import threading
+
+    worker_count = 4
+    start_barrier = threading.Barrier(worker_count)
+    errors = []
+
+    def writer(idx: int) -> None:
+        try:
+            start_barrier.wait(timeout=5)
+            store = ResumeManifest(tmp_path)
+            with store.locked():
+                store.save_item(
+                    f"item-{idx}",
+                    {"label": f"Volume_{idx:02d}", "status": "completed", "artifacts": []},
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(worker_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    manifest = ResumeManifest(tmp_path)
+    assert not manifest.lock_path.exists()
+    assert sorted(manifest.data["items"].keys()) == [f"item-{i}" for i in range(worker_count)]
+
+
+def test_process_unit_runs_processing_stage_outside_manifest_lock(tmp_path):
+    import threading
+
+    output = tmp_path / "out"
+    output.mkdir()
+    both_processing = threading.Barrier(2)
+    errors = []
+
+    def run_unit(idx: int) -> None:
+        try:
+            source = _make_input(tmp_path, f"ParallelUnit_{idx:02d}")
+            store = ResumeManifest(output)
+            stage_dir = store.state_dir / "staging" / f"u{idx}"
+
+            def fake_process(staging: Path) -> dict:
+                both_processing.wait(timeout=5)
+                target = staging / f"ParallelUnit_{idx:02d}.cbz"
+                shutil.copy2(source, target)
+                return {
+                    "title": f"ParallelUnit_{idx:02d}",
+                    "input": str(source),
+                    "output": str(target),
+                    "pages": 1,
+                    "time_seconds": 0.1,
+                    "size_mb": 0.01,
+                    "status": "ok",
+                    "requested_format": "CBZ",
+                }
+
+            store.process_unit(
+                item_id=store.unit_id(f"unit-{idx}"),
+                label=f"ParallelUnit_{idx:02d}",
+                source_fingerprint={"sha256": f"hash-{idx}"},
+                config_fingerprint="cfg-hash",
+                stage_dir=stage_dir,
+                process=fake_process,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_unit, args=(i,)) for i in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["items"]) == 2
+    assert all(rec["status"] == "completed" for rec in manifest["items"].values())

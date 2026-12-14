@@ -375,6 +375,352 @@ def test_pipeline_directory_off_chapters_off_single_and_custom_mapping(monkeypat
     assert (out_map / "LooseSeries_Vol_01.cbz").is_file()
 
 
+def test_pipeline_validates_parallel_and_vram_options(monkeypatch):
+    from kira import pipeline as pipeline_module
+    from kira.resources import GpuProfile
+
+    with pytest.raises(ValueError, match="parallel_volumes"):
+        MangaPipeline(parallel_volumes=0)
+    with pytest.raises(ValueError, match="parallel_volumes"):
+        MangaPipeline(parallel_volumes=True)
+    with pytest.raises(ValueError, match="parallel_volumes"):
+        MangaPipeline(parallel_volumes="invalid")
+    with pytest.raises(ValueError, match="gpu_concurrency"):
+        MangaPipeline(gpu_concurrency=0)
+    with pytest.raises(ValueError, match="gpu_concurrency"):
+        MangaPipeline(gpu_concurrency="bad")
+    with pytest.raises(ValueError, match="VRAM watermarks"):
+        MangaPipeline(vram_low_watermark=80.0, vram_high_watermark=80.0)
+    with pytest.raises(ValueError, match="VRAM watermarks"):
+        MangaPipeline(vram_low_watermark=85.0, vram_high_watermark=70.0)
+    with pytest.raises(ValueError, match="tile"):
+        MangaPipeline(tile=-1)
+
+    l4 = GpuProfile("L4", "NVIDIA L4", 22.5, 600, 2, 2)
+    monkeypatch.setattr(pipeline_module, "detect_gpu_profile", lambda: l4)
+    p_l4 = MangaPipeline(tile=0, parallel_volumes="auto", gpu_concurrency="auto")
+    assert p_l4.effective_parallel_volumes == 2
+    assert p_l4.effective_gpu_concurrency == 2
+    assert p_l4.upscaler.tile == 600
+
+    t4 = GpuProfile("T4", "Tesla T4", 15.0, 400, 2, 1)
+    monkeypatch.setattr(pipeline_module, "detect_gpu_profile", lambda: t4)
+    p_t4 = MangaPipeline(tile=0, parallel_volumes="auto", gpu_concurrency="auto")
+    assert p_t4.effective_parallel_volumes == 2
+    assert p_t4.effective_gpu_concurrency == 1
+    assert p_t4.upscaler.tile == 400
+
+
+def _seed_cbz_dir(tmp_path: Path, dir_name: str, titles: list) -> Path:
+    staging = tmp_path / f"{dir_name}_src"
+    staging.mkdir()
+    in_dir = tmp_path / dir_name
+    in_dir.mkdir()
+    for title in titles:
+        cbz = _make_cbz(staging, title, 1)
+        shutil.move(str(cbz), str(in_dir / f"{title}.cbz"))
+    return in_dir
+
+
+def test_pipeline_parallel_gpu_cpu_overlap_serializes_gpu_stage(tmp_path):
+    import threading
+
+    in_dir = _seed_cbz_dir(tmp_path, "inputs", ["Vol_01", "Vol_02"])
+    out_dir = tmp_path / "out"
+
+    pipeline = MangaPipeline(
+        device="cpu",
+        kindle_profile="KPW5",
+        output_format="CBZ",
+        keep_upscaled_cbz=False,
+        workers=1,
+        parallel_volumes=2,
+        gpu_concurrency=1,
+        adaptive_vram=False,
+    )
+
+    state_lock = threading.Lock()
+    active_gpu = 0
+    max_active_gpu = 0
+    upscale_order = []
+    first_in_convert = threading.Event()
+    second_entered_upscale = threading.Event()
+
+    def tracked_upscale(images, output_dir):
+        nonlocal active_gpu, max_active_gpu
+        with state_lock:
+            active_gpu += 1
+            max_active_gpu = max(max_active_gpu, active_gpu)
+            upscale_index = len(upscale_order)
+            upscale_order.append(upscale_index)
+        try:
+            if upscale_index == 1:
+                # Prove Vol 2 starts GPU upscale while Vol 1 is still inside converter.convert()
+                assert first_in_convert.wait(timeout=5), "Expected first volume to be inside convert()"
+                second_entered_upscale.set()
+            output_dir = Path(output_dir)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for image in images:
+                dst = output_dir / image.name
+                shutil.copy2(image, dst)
+                out.append(dst)
+            return out
+        finally:
+            with state_lock:
+                active_gpu -= 1
+
+    first_convert_claimed = False
+
+    def tracked_convert(input_path, output_dir, title):
+        nonlocal first_convert_claimed
+        is_first = False
+        with state_lock:
+            if not first_convert_claimed:
+                first_convert_claimed = True
+                is_first = True
+        if is_first:
+            first_in_convert.set()
+            assert second_entered_upscale.wait(timeout=5), "Expected second volume to enter GPU upscale during convert()"
+        out_file = Path(output_dir) / f"{title}.cbz"
+        return create_cbz_archive(Path(input_path), out_file)
+
+    pipeline.upscaler.upscale_batch = tracked_upscale
+    pipeline.converter.convert = tracked_convert
+
+    results = pipeline.process_directory(in_dir, out_dir)
+
+    assert pipeline.last_failures == []
+    assert [item["title"] for item in results] == ["Vol_01", "Vol_02"]
+    assert max_active_gpu == 1
+    assert first_in_convert.is_set()
+    assert second_entered_upscale.is_set()
+
+
+def test_pipeline_multi_volume_gpu_parallel_and_vram_governor_throttling(tmp_path, monkeypatch):
+    import threading
+    from kira.resources import AdaptiveResourceGovernor, GovernorConfig, ResourceSnapshot
+    from kira.upscaler import MangaUpscaler
+
+    # Part 1: VRAM healthy -> 2 volumes upscale concurrently on 2 isolated upscaler instances
+    in_healthy = _seed_cbz_dir(tmp_path, "inputs_healthy", ["Vol_01", "Vol_02"])
+
+    pipeline_ok = MangaPipeline(
+        device="cpu",
+        kindle_profile="KPW5",
+        output_format="CBZ",
+        keep_upscaled_cbz=False,
+        workers=1,
+        parallel_volumes=2,
+        gpu_concurrency=2,
+        adaptive_vram=True,
+    )
+    pipeline_ok.resource_governor = AdaptiveResourceGovernor(
+        config=GovernorConfig(max_concurrency=2, cooldown_seconds=5.0, poll_interval_seconds=0.02),
+        sampler=lambda: ResourceSnapshot(vram_used_pct=40.0, vram_free_mb=14000.0, ram_used_pct=40.0, disk_free_mb=20000.0),
+    )
+
+    both_on_gpu = threading.Barrier(2)
+    seen_upscaler_ids = set()
+    id_lock = threading.Lock()
+
+    def concurrent_upscale(self, images, output_dir):
+        with id_lock:
+            seen_upscaler_ids.add(id(self))
+        both_on_gpu.wait(timeout=5)
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for image in images:
+            dst = output_dir / image.name
+            shutil.copy2(image, dst)
+            out.append(dst)
+        return out
+
+    monkeypatch.setattr(MangaUpscaler, "upscale_batch", concurrent_upscale)
+
+    results_ok = pipeline_ok.process_directory(in_healthy, tmp_path / "out_healthy")
+    assert [r["title"] for r in results_ok] == ["Vol_01", "Vol_02"]
+    assert len(seen_upscaler_ids) == 2
+
+    # Part 2: VRAM pressure >= high_watermark throttles to 1 slot until <= low_watermark + cooldown
+    in_throttled = _seed_cbz_dir(tmp_path, "inputs_throttled", ["Vol_01", "Vol_02"])
+
+    now = [0.0]
+    snapshot = [ResourceSnapshot(vram_used_pct=88.0, vram_free_mb=1000.0, ram_used_pct=40.0, disk_free_mb=20000.0)]
+    governor = AdaptiveResourceGovernor(
+        config=GovernorConfig(
+            max_concurrency=2,
+            high_vram_pct=80.0,
+            low_vram_pct=60.0,
+            cooldown_seconds=5.0,
+            poll_interval_seconds=0.02,
+        ),
+        sampler=lambda: snapshot[0],
+        clock=lambda: now[0],
+    )
+    pipeline_throttled = MangaPipeline(
+        device="cpu",
+        kindle_profile="KPW5",
+        output_format="CBZ",
+        keep_upscaled_cbz=False,
+        workers=1,
+        parallel_volumes=2,
+        gpu_concurrency=2,
+        adaptive_vram=True,
+    )
+    pipeline_throttled.resource_governor = governor
+
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    lock = threading.Lock()
+    entered_count = 0
+
+    def governed_upscale(self, images, output_dir):
+        nonlocal entered_count
+        with lock:
+            idx = entered_count
+            entered_count += 1
+        if idx == 0:
+            first_started.set()
+            assert not second_started.wait(timeout=0.1), "Governor should block 2nd GPU slot under high VRAM"
+            assert governor.current_limit == 1
+            # Drop VRAM below low watermark and advance past cooldown -> wakes 2nd GPU slot while 1st still holds GPU
+            snapshot[0] = ResourceSnapshot(vram_used_pct=45.0, vram_free_mb=14000.0, ram_used_pct=40.0, disk_free_mb=20000.0)
+            now[0] = 6.0
+            assert second_started.wait(timeout=5), "Governor should resume 2nd GPU slot after cooldown"
+            release_first.wait(timeout=5)
+        else:
+            second_started.set()
+            release_first.set()
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for image in images:
+            dst = output_dir / image.name
+            shutil.copy2(image, dst)
+            out.append(dst)
+        return out
+
+    monkeypatch.setattr(MangaUpscaler, "upscale_batch", governed_upscale)
+
+    results_throttled = pipeline_throttled.process_directory(in_throttled, tmp_path / "out_throttled")
+    assert [r["title"] for r in results_throttled] == ["Vol_01", "Vol_02"]
+    assert governor.current_limit == 2
+
+
+def test_pipeline_parallel_preserves_order_for_directory_and_expanded_bundles(monkeypatch, tmp_path):
+    import threading
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t, meta=None: {}))
+
+    # 1. Directory where Vol_02 completes before Vol_01
+    in_dir = _seed_cbz_dir(tmp_path, "dir_in", ["Vol_01", "Vol_02"])
+
+    vol2_finished = threading.Event()
+    pipeline = _make_fake_pipeline(parallel_volumes=2, gpu_concurrency=2, adaptive_vram=False)
+
+    def reverse_speed_convert(input_path, output_dir, title):
+        if title == "Vol_01":
+            assert vol2_finished.wait(timeout=5)
+        out = create_cbz_archive(Path(input_path), Path(output_dir) / f"{title}.cbz")
+        if title == "Vol_02":
+            vol2_finished.set()
+        return out
+
+    pipeline.converter.convert = reverse_speed_convert
+    dir_results = pipeline.process_directory(in_dir, tmp_path / "dir_out")
+    assert [r["title"] for r in dir_results] == ["Vol_01", "Vol_02"]
+
+    # 2. Expanded bundle where Vol_02 completes before Vol_01
+    bundle = _make_nested_bundle(tmp_path, "OrderedSeries", 2, as_cbz=True)
+    bundle_vol2_done = threading.Event()
+    p_bundle = _make_fake_pipeline(
+        auto_merge_mode="chunks",
+        chapters_per_volume=1,
+        parallel_volumes=2,
+        gpu_concurrency=2,
+        adaptive_vram=False,
+    )
+
+    def reverse_bundle_convert(input_path, output_dir, title):
+        if title.endswith("Vol_01"):
+            assert bundle_vol2_done.wait(timeout=5)
+        out = create_cbz_archive(Path(input_path), Path(output_dir) / f"{title}.cbz")
+        if title.endswith("Vol_02"):
+            bundle_vol2_done.set()
+        return out
+
+    p_bundle.converter.convert = reverse_bundle_convert
+    p_bundle.process_item(bundle, tmp_path / "bundle_out")
+    assert [r["title"] for r in p_bundle._last_item_results] == [
+        "OrderedSeries_Vol_01",
+        "OrderedSeries_Vol_02",
+    ]
+
+
+def test_pipeline_parallel_resume_and_zip_batch(tmp_path):
+    import json
+    import zipfile
+
+    in_dir = _seed_cbz_dir(tmp_path, "inputs", ["Volume_01", "Volume_02", "Volume_03"])
+    out_dir = tmp_path / "out"
+
+    pipeline = _make_fake_pipeline(parallel_volumes=2, gpu_concurrency=2, adaptive_vram=False)
+    upscale_calls = []
+    base_fake = pipeline.upscaler.upscale_batch
+
+    def counting_upscale(images, output_dir):
+        upscale_calls.append(len(images))
+        return base_fake(images, output_dir)
+
+    pipeline.upscaler.upscale_batch = counting_upscale
+
+    first = pipeline.process_directory(in_dir, out_dir, resume=True, zip_batch=True)
+    assert pipeline.last_failures == []
+    assert [r["title"] for r in first[:-1]] == ["Volume_01", "Volume_02", "Volume_03"]
+    assert len(upscale_calls) == 3
+
+    batch_zip = Path(first[-1]["output"])
+    assert batch_zip.is_file()
+    with zipfile.ZipFile(batch_zip) as archive:
+        assert archive.namelist() == ["Volume_01.cbz", "Volume_02.cbz", "Volume_03.cbz"]
+
+    manifest = json.loads((out_dir / ".kira" / "resume-manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["items"]) == 3
+    assert all(rec["status"] == "completed" for rec in manifest["items"].values())
+
+    # Second run skips every volume and reuses validated ZIP without re-upscaling
+    second = pipeline.process_directory(in_dir, out_dir, resume=True, zip_batch=True)
+    assert len(upscale_calls) == 3
+    assert all(item["resume_state"] == "skipped" for item in second)
+
+
+def test_pipeline_parallel_records_partial_failure_without_aborting_siblings(tmp_path):
+    in_dir = _seed_cbz_dir(tmp_path, "inputs", ["Vol_01", "Vol_02_bad", "Vol_03"])
+
+    pipeline = _make_fake_pipeline(parallel_volumes=2, gpu_concurrency=2, adaptive_vram=False)
+    base_fake = pipeline.upscaler.upscale_batch
+
+    def failing_upscale(images, output_dir):
+        if "Vol_02_bad" in str(output_dir):
+            raise RuntimeError("corrupt volume")
+        return base_fake(images, output_dir)
+
+    pipeline.upscaler.upscale_batch = failing_upscale
+
+    results = pipeline.process_directory(in_dir, tmp_path / "out")
+
+    assert [r["title"] for r in results] == ["Vol_01", "Vol_03"]
+    assert len(pipeline.last_failures) == 1
+    assert pipeline.last_failures[0]["item"].endswith("Vol_02_bad.cbz")
+    assert "corrupt volume" in pipeline.last_failures[0]["error"]
+
+
 @pytest.mark.parametrize("source_kind", ["cbz", "folder", "without_metadata"])
 def test_pipeline_preserves_existing_comicinfo(tmp_path, monkeypatch, source_kind):
     import zipfile
