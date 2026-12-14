@@ -61,6 +61,8 @@ Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **C
 - `Chapters_Per_Volume`, `Allow_Estimated_Fallback` e `Volume_Mapping_File`: permitem controlar blocos fixos, estimativa por metadados ou arquivo JSON/YAML no Drive.
 - Se qualquer item falhar (inclusive falha de auto-merge com 0 volumes), a célula interrompe com `RuntimeError` listando os erros em vez de reportar sucesso.
 
+`Smart_Upscale_Min_Dim = 2000` pula o upscale em páginas com resolução suficiente. Em páginas duplas, compara a altura. Use `0` para forçar o upscale em todas as páginas. As opções equivalentes são `kira process --smart-upscale-min-dim` e `kira colab-run --smart-upscale-min-dim`.
+
 Na seção **Paralelismo de Volumes e Governador de VRAM** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
 - `Parallel_Volumes = "auto"` e `GPU_Concurrency = "auto"` detectam a GPU do runtime automaticamente:
   - **T4 (16 GB)**: `2` volumes em paralelo / `1` slot GPU (overlap GPU×CPU puro — enquanto o Volume 1 converte no KCC/Canvas/CBZ na CPU, o Volume 2 já inicia o upscale na GPU).

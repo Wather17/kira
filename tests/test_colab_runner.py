@@ -287,3 +287,17 @@ def test_remote_script_aborts_on_bootstrap_failure(monkeypatch, failure_index):
         with pytest.raises(subprocess.CalledProcessError, match="exit status 5"):
             exec(script, {})
     assert len(calls) == failure_index + 1
+
+
+def test_remote_script_forwards_smart_upscale_threshold():
+    script = _build_remote_script_code(
+        "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
+        smart_upscale_min_dim=0,
+    )
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    command = run.call_args.args[0]
+    assert command[command.index("--smart-upscale-min-dim") + 1] == "0"
+    with pytest.raises(ValueError, match="smart_upscale_min_dim"):
+        run_pipeline_on_colab("Manga", "Out", smart_upscale_min_dim=-1)

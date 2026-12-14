@@ -352,3 +352,49 @@ def test_create_isolated_upscaler_shares_weights_and_governor_with_independent_s
     assert override.governor is other_governor
     assert override.tile == 800
     assert override.weights_path == base.weights_path
+
+
+def test_smart_upscale_skips_model_on_high_resolution_batch(tmp_path, monkeypatch):
+    page = tmp_path / "portrait.png"
+    Image.new("RGB", (2000, 2800), (60, 60, 60)).save(page)
+    upscaler = MangaUpscaler(grayscale=True, workers=2)
+    load = MagicMock(side_effect=AssertionError("model must stay unloaded"))
+    monkeypatch.setattr(upscaler, "_load_model", load)
+    outputs = upscaler.upscale_batch([page] * 2, tmp_path / "output")
+
+    load.assert_not_called()
+    assert upscaler.last_batch_stats == {"ai_upscaled_pages": 0, "smart_skipped_pages": 2}
+    for path in outputs:
+        with Image.open(path) as result:
+            assert result.mode == "L"
+            assert result.size == (1714, 2400)
+            assert result.getextrema() == (60, 60)
+
+
+@pytest.mark.parametrize("min_dim,expected_indexes", [(2000, [1, 2]), (0, [0, 1, 2]), (None, [0, 1, 2])])
+def test_smart_upscale_classifies_spread_and_can_force_upscale(tmp_path, min_dim, expected_indexes):
+    sizes = [(2200, 3000), (2100, 1400), (800, 1200)]
+    pages = [tmp_path / f"page_{index}.png" for index in range(len(sizes))]
+    for path, size in zip(pages, sizes):
+        Image.new("RGB", size, "white").save(path)
+
+    upscaler = MangaUpscaler(smart_upscale_min_dim=min_dim, workers=2)
+    model = MagicMock()
+    model.enhance.side_effect = lambda image, outscale: (image, None)
+    upscaler.upscaler = model
+    upscaler.upscale_batch(pages, tmp_path / "output")
+
+    processed_sizes = [call.args[0].shape[1::-1] for call in model.enhance.call_args_list]
+    assert sorted(processed_sizes) == sorted(sizes[index] for index in expected_indexes)
+    assert upscaler.last_batch_stats == {
+        "ai_upscaled_pages": len(expected_indexes),
+        "smart_skipped_pages": len(sizes) - len(expected_indexes),
+    }
+    upscaler.upscale_batch([], tmp_path / "output")
+    assert upscaler.last_batch_stats == {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
+
+
+def test_smart_upscale_validates_and_clones_threshold():
+    with pytest.raises(ValueError, match="smart_upscale_min_dim"):
+        MangaUpscaler(smart_upscale_min_dim=-1)
+    assert MangaUpscaler(smart_upscale_min_dim=550).create_isolated_upscaler().smart_upscale_min_dim == 550

@@ -4,7 +4,7 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 import cv2
 import numpy as np
 from PIL import Image
@@ -48,6 +48,15 @@ MODEL_URLS = {
 
 _WEIGHTS_DOWNLOAD_LOCK = threading.Lock()
 MIN_OOM_TILE = 128
+DEFAULT_SMART_UPSCALE_MIN_DIM = 2000
+
+
+def normalize_smart_upscale_min_dim(value: Optional[int]) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("smart_upscale_min_dim must be a non-negative integer or None.")
+    return value
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -98,6 +107,7 @@ class MangaUpscaler:
         verbose: bool = False,
         workers: int = 2,
         governor: Optional[AdaptiveResourceGovernor] = None,
+        smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
     ):
         if model_name not in MODEL_URLS:
             default_model = "RealESRGAN_x4plus_anime_6B"
@@ -110,6 +120,8 @@ class MangaUpscaler:
         self.pre_pad = pre_pad
         self.grayscale = grayscale
         self.max_dimension = max_dimension
+        self.smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
+        self.last_batch_stats = {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
         self.verbose = verbose
         self.workers = max(1, int(workers))
 
@@ -161,6 +173,7 @@ class MangaUpscaler:
             verbose=self.verbose,
             workers=self.workers,
             governor=shared_governor,
+            smart_upscale_min_dim=self.smart_upscale_min_dim,
         )
         clone.weights_path = self.weights_path
         return clone
@@ -295,28 +308,52 @@ class MangaUpscaler:
         h, w = img.shape[:2]
         return cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
 
-    def upscale_image(self, input_path: Union[str, Path], output_path: Union[str, Path]) -> Path:
-        """Upscale a single image file and write to output_path."""
-        input_path = Path(input_path)
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+    def _smart_skip(self, width: int, height: int) -> bool:
+        effective_dim = height if width > height * 1.2 else max(width, height)
+        return self.smart_upscale_min_dim > 0 and effective_dim >= self.smart_upscale_min_dim
 
-        with self._enhance_lock:
-            self._load_model()
+    def _needs_model(self, path: Path) -> bool:
+        if not self.smart_upscale_min_dim:
+            return True
+        try:
+            with Image.open(path) as image:
+                width, height = image.size
+                if image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                return not self._smart_skip(width, height)
+        except (OSError, ValueError):
+            # OpenCV can still decode some images Pillow cannot identify.
+            return False
+
+    def upscale_image(self, input_path: Union[str, Path], output_path: Union[str, Path]) -> Path:
+        """Process one page and return its output path."""
+        path, _ = self._upscale_page(Path(input_path), Path(output_path))
+        return path
+
+    def _upscale_page(self, input_path: Path, output_path: Path) -> Tuple[Path, bool]:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Read image using OpenCV
         img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
         if img is None:
             # Try PIL fallback for webp or unusual formats
-            pil_img = Image.open(input_path).convert('RGB')
-            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            with Image.open(input_path) as pil_img:
+                img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-        if self.upscaler == "FALLBACK":
-            # Simple high-quality Lanczos upscale as fallback when GPU / realesrgan fails
-            h, w = img.shape[:2]
-            output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+        height, width = img.shape[:2]
+        skipped = self._smart_skip(width, height)
+        if skipped:
+            output = img
         else:
-            output = self._enhance_with_oom_recovery(img, input_path.name)
+            if self.upscaler is None:
+                with self._enhance_lock:
+                    self._load_model()
+            if self.upscaler == "FALLBACK":
+                output = cv2.resize(
+                    img, (width * self.scale, height * self.scale), interpolation=cv2.INTER_LANCZOS4
+                )
+            else:
+                output = self._enhance_with_oom_recovery(img, input_path.name)
 
         # Convert to grayscale if requested (ideal for Kindle e-ink screens)
         if self.grayscale:
@@ -338,22 +375,23 @@ class MangaUpscaler:
             written = cv2.imwrite(str(output_path), output)
         if not written:
             raise OSError(f"Failed to write upscaled image to {output_path}")
-        return output_path
+        return output_path, skipped
 
 
     def upscale_batch(self, image_paths: List[Path], output_dir: Union[str, Path]) -> List[Path]:
         """Upscale a batch of image files with progress bar and optional multithreaded concurrency."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        self.last_batch_stats = {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
         if not image_paths:
             return []
 
-        # Pre-load model once before threads start
-        with self._enhance_lock:
-            self._load_model()
+        if self.upscaler is None and any(self._needs_model(path) for path in image_paths):
+            with self._enhance_lock:
+                self._load_model()
 
         print(f"[Kira] Processing {len(image_paths)} pages using {self.model_name} (Device: {self.device_str}, FP16: {self.half}, Workers: {self.workers})...")
-        results: List[Optional[Path]] = [None] * len(image_paths)
+        results: List[Optional[Tuple[Path, bool]]] = [None] * len(image_paths)
 
         names = [path.name for path in image_paths]
         if len({name.casefold() for name in names}) != len(names) or names != natural_sort_filenames(names):
@@ -368,18 +406,25 @@ class MangaUpscaler:
         if self.workers <= 1:
             for idx, img_path in enumerate(tqdm(image_paths, desc="Upscaling Manga Pages", unit="page")):
                 out_file = destinations[idx]
-                results[idx] = self.upscale_image(img_path, out_file)
+                results[idx] = self._upscale_page(img_path, out_file)
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             with tqdm(total=len(image_paths), desc="Upscaling Manga Pages (Concurrent)", unit="page") as pbar:
                 with ThreadPoolExecutor(max_workers=self.workers) as executor:
                     futures = {
-                        executor.submit(self.upscale_image, path, destinations[i]): i
+                        executor.submit(self._upscale_page, path, destinations[i]): i
                         for i, path in enumerate(image_paths)
                     }
                     for future in as_completed(futures):
                         results[futures[future]] = future.result()
                         pbar.update(1)
 
-        return [r for r in results if r is not None]
+        # Workers return their own skip decision. Only the batch caller aggregates it.
+        completed = [result for result in results if result is not None]
+        skipped = sum(was_skipped for _, was_skipped in completed)
+        upscaled = len(completed) - skipped
+        self.last_batch_stats = {"ai_upscaled_pages": upscaled, "smart_skipped_pages": skipped}
+        print(f"[Kira] Upscale summary: {upscaled} upscaled, {skipped} skipped "
+              f"(threshold: {self.smart_upscale_min_dim}px)")
+        return [path for path, _ in completed]
