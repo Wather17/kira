@@ -11,6 +11,7 @@ from rich.console import Console
 from kira.canvas import DEFAULT_CANVAS
 from kira.pipeline import parse_concurrency_option
 from kira.resources import GovernorConfig
+from kira.size_guard import DEFAULT_MAX_EPUB_MB, SizeGuardConfig
 from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, normalize_smart_upscale_min_dim
 
 console = Console()
@@ -56,8 +57,11 @@ def _build_remote_script_code(
     auto_levels: bool = False,
     dry_run: bool = False,
     strict_chapters: bool = False,
+    size_guard_mode: str = "auto",
+    max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
+    SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
     smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
     parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
     parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
@@ -114,6 +118,8 @@ smart_upscale_min_dim = {smart_upscale_min_dim}
 auto_levels = {bool(auto_levels)!r}
 dry_run = {bool(dry_run)!r}
 strict_chapters = {bool(strict_chapters)!r}
+size_guard_mode = {size_guard_mode!r}
+max_epub_mb = {float(max_epub_mb)!r}
 cropping = {json.dumps(cropping)}
 preserve_margin = {json.dumps(preserve_margin)}
 canvas_enabled = {canvas_enabled!r}
@@ -149,6 +155,8 @@ try:
         '--tile', str(tile),
         '--workers', str(workers),
         '--smart-upscale-min-dim', str(smart_upscale_min_dim),
+        '--size-guard-mode', size_guard_mode,
+        '--max-epub-mb', str(max_epub_mb),
         '--cropping', str(cropping),
         '--preserve-margin', str(preserve_margin),
         '--auto-merge-mode', str(auto_merge_mode),
@@ -227,11 +235,14 @@ def run_pipeline_on_colab(
     auto_levels: bool = False,
     dry_run: bool = False,
     strict_chapters: bool = False,
+    size_guard_mode: str = "auto",
+    max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
     and release the GPU compute upon completion.
     """
+    SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
     smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
     parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
     parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
@@ -277,6 +288,8 @@ def run_pipeline_on_colab(
             auto_levels=auto_levels,
             dry_run=dry_run,
             strict_chapters=strict_chapters,
+            size_guard_mode=size_guard_mode,
+            max_epub_mb=max_epub_mb,
             cropping=cropping,
             preserve_margin=preserve_margin,
             canvas_enabled=canvas_enabled,

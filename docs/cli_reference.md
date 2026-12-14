@@ -54,6 +54,8 @@ kira process [OPÇÕES]
 | `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
+| `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
+| `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
@@ -115,6 +117,8 @@ kira process -i "./capitulos" -o "./saida_kindle" --resume --dry-run
 
 A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída do lote vem da execução normal. No modo oficial, a auditoria sinaliza lacunas dentro da faixa local em volumes com capítulos presentes, além de arquivos sem associação. Ative `--strict-chapters` para tratar esses avisos como erro.
 
+Para ajustar o limite de um EPUB, use `--size-guard-mode auto --max-epub-mb 195`. O modo `auto` recomprime JPEGs e divide o livro em partes quando necessário. Use `compress` para apenas recomprimir, `warn` para receber um aviso ou `off` para desativar. Ao retomar uma execução anterior à guarda de tamanho, use `--size-guard-mode off` para manter a configuração do lote antigo.
+
 ## 2. `kira colab-run`
 Aloca uma máquina virtual com GPU NVIDIA no Google Colab remotamente, monta o Google Drive, executa o pipeline e desliga a VM automaticamente ao terminar.
 
@@ -150,6 +154,8 @@ kira colab-run [OPÇÕES]
 | `--volume-mapping` | `TEXT` | `None` | Caminho no Google Drive para JSON/YAML customizado de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume em `chunks` (ou fallback em `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
+| `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
+| `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
 | `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
 | `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |

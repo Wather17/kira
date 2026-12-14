@@ -412,26 +412,44 @@ class ResumeManifest:
         if not candidates:
             raise ResumeError(f"Processing {label} produced no final artifacts")
         primary_path = Path(str(result["output"])).resolve()
-        if primary_path not in [path.resolve() for path in candidates]:
+        staged_paths = {path.resolve() for path in candidates}
+        if primary_path not in staged_paths:
             raise ResumeError(f"Pipeline primary output was not found in staging: {primary_path}")
 
-        sorted_candidates = sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix())
+        parts = result.get("output_parts") or []
+        part_pages = {Path(part["output"]).resolve(): int(part["pages"]) for part in parts}
+        primary_pages = part_pages or {primary_path: int(result.get("pages", 0))}
+        if primary_path not in primary_pages or not primary_pages.keys() <= staged_paths:
+            raise ResumeError(f"An EPUB part was not found in staging for {label}")
+        primary_order = {path: index for index, path in enumerate(primary_pages)}
+        sorted_candidates = sorted(
+            candidates,
+            key=lambda path: (primary_order.get(path.resolve(), len(primary_order)), path.relative_to(stage_dir).as_posix()),
+        )
         artifacts = []
+        published_paths = {}
         for candidate in sorted_candidates:
-            pages = int(result.get("pages", 0)) if candidate.resolve() == primary_path else None
+            resolved = candidate.resolve()
+            pages = primary_pages.get(resolved)
             metadata = validate_artifact(candidate, pages)
             relative = candidate.relative_to(stage_dir)
             target = self.output_dir / relative
+            published_paths[resolved] = str(target)
             artifacts.append({
                 "path": str(target),
                 "size": metadata["size"],
                 "sha256": metadata["sha256"],
                 "format": metadata["format"],
-                "kind": "primary" if candidate.resolve() == primary_path else "auxiliary",
+                "kind": "primary" if resolved in primary_pages else "auxiliary",
                 "pages": pages,
             })
-        final_primary = next(item for item in artifacts if item["kind"] == "primary")
-        effective_format = Path(final_primary["path"]).suffix.lower().lstrip(".").upper()
+        final_primary = published_paths[primary_path]
+        published_result = {**result, "output": final_primary}
+        if parts:
+            published_result["output_parts"] = [
+                {**part, "output": published_paths[Path(part["output"]).resolve()]} for part in parts
+            ]
+        effective_format = Path(final_primary).suffix.lower().lstrip(".").upper()
         requested_format = str(result.get("requested_format", effective_format)).upper()
         is_fallback = effective_format != requested_format
         if requested_format in {"AZW3", "MOBI"}:
@@ -448,7 +466,7 @@ class ResumeManifest:
                 "effective_format": effective_format,
                 "fallback": is_fallback,
                 "updated": datetime.now(timezone.utc).isoformat(),
-                "result": {**result, "output": final_primary["path"]},
+                "result": published_result,
             })
             self.save_item(item_id, record)
             if interrupt_hook:

@@ -336,3 +336,21 @@ def test_merge_volumes_forwards_strict_chapters(tmp_path):
     assert result.exit_code == 1
     assert "Orphan chapter files" in result.output
     assert merger.return_value.merge_all_volumes.call_args.kwargs["strict_chapters"] is True
+
+
+def test_cli_passes_and_validates_epub_size_limit(tmp_path):
+    source = tmp_path / "input.cbz"
+    source.touch()
+    commands = (
+        (["process", "-i", str(source), "-o", str(tmp_path / "out")], "kira.cli.MangaPipeline"),
+        (["colab-run", "-i", "Manga", "-o", "Out"], "kira.colab_runner.run_pipeline_on_colab"),
+    )
+    for command, target in commands:
+        with patch(target) as handler, patch("kira.cli._print_summary"):
+            result = CliRunner().invoke(cli, [*command, "--size-guard-mode", "compress", "--max-epub-mb", "175.5"])
+            assert result.exit_code == 0, result.output
+            assert handler.call_args.kwargs["size_guard_mode"] == "compress"
+            assert handler.call_args.kwargs["max_epub_mb"] == 175.5
+            result = CliRunner().invoke(cli, [*command, "--max-epub-mb", "nan"])
+            assert result.exit_code == 1
+            assert "finite number" in result.output
