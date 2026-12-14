@@ -1,3 +1,4 @@
+import inspect
 import json
 import re
 import shutil
@@ -246,13 +247,32 @@ class VolumeMerger:
             self.manga_title = auto_detect_manga_title(chapters_dir)
             print(f"[Kira Merger] Auto-detected Manga Title: '{self.manga_title}'")
 
+        from kira.providers import OnlineMangaProvider
+
+        def _call_with_optional_meta(func, title: str, metadata: Optional[Dict[str, Any]]):
+            try:
+                params = inspect.signature(func).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "meta" in params:
+                return func(title, meta=metadata)
+            return func(title)
+
+        # Resolve series metadata ONCE for the whole run (O(1) per series, not O(volumes)).
+        meta = None
+        try:
+            meta = OnlineMangaProvider.search_manga_metadata(self.manga_title)
+        except Exception as e:
+            print(f"[Kira Merger] Warning: metadata lookup failed for '{self.manga_title}': {e}")
+
         if mapping is None:
             if "attack" in self.manga_title.lower() or "shingeki" in self.manga_title.lower():
                 vol_map = AOT_VOLUME_MAPPING
             else:
-                from kira.providers import OnlineMangaProvider
                 print(f"[Kira Merger] Querying online volume division for '{self.manga_title}'...")
-                fetched_map = OnlineMangaProvider.fetch_volume_chapter_mapping(self.manga_title)
+                fetched_map = _call_with_optional_meta(
+                    OnlineMangaProvider.fetch_volume_chapter_mapping, self.manga_title, meta
+                )
                 if not fetched_map:
                     print(
                         f"[Kira Merger] No reliable volume mapping found for '{self.manga_title}'. "
@@ -272,17 +292,11 @@ class VolumeMerger:
 
         output_files = []
 
-        # Resolve series metadata and volume covers ONCE for the whole run (O(1) per series,
-        # not O(volumes)); failures produce a single warning and merge still proceeds.
-        from kira.providers import OnlineMangaProvider
-        meta = None
         vol_covers = {}
         try:
-            meta = OnlineMangaProvider.search_manga_metadata(self.manga_title)
-        except Exception as e:
-            print(f"[Kira Merger] Warning: metadata lookup failed for '{self.manga_title}': {e}")
-        try:
-            vol_covers = OnlineMangaProvider.fetch_volume_covers(self.manga_title) or {}
+            vol_covers = _call_with_optional_meta(
+                OnlineMangaProvider.fetch_volume_covers, self.manga_title, meta
+            ) or {}
         except Exception as e:
             print(f"[Kira Merger] Warning: volume covers lookup failed for '{self.manga_title}': {e}")
 
