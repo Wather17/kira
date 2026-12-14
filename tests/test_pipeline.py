@@ -961,3 +961,41 @@ def test_pipeline_writes_a_report_when_every_input_fails(tmp_path):
     assert pipeline.process_directory(inputs, tmp_path / "out") == []
     assert "Livros na saída · 0" in pipeline.last_report_path.read_text()
     assert "broken.cbz" in pipeline.last_report_path.read_text()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_independent_batch_rejects_output_title_collisions(tmp_path, resume):
+    source = tmp_path / "inputs"
+    folder = source / "Album"
+    folder.mkdir(parents=True)
+    Image.new("RGB", (10, 10), "red").save(folder / "001.png")
+    archive = _make_cbz(tmp_path, "Album", 1)
+    archive.rename(source / archive.name)
+    out = tmp_path / "out"
+    pipeline = MangaPipeline(output_format="CBZ", auto_merge_mode="off_chapters")
+
+    with patch.object(pipeline, "process_item") as process:
+        with pytest.raises(RuntimeError, match="same output title.*Album, Album.cbz"):
+            pipeline.plan_batch(source, out, resume=resume)
+        assert not out.exists()
+        with pytest.raises(RuntimeError, match="same output title.*Album, Album.cbz"):
+            pipeline.process_directory(source, out, resume=resume)
+        process.assert_not_called()
+    assert list(out.iterdir()) == []
+
+
+def test_combined_batch_can_use_inputs_with_the_same_title(tmp_path):
+    source = tmp_path / "inputs"
+    folder = source / "Album"
+    folder.mkdir(parents=True)
+    Image.new("RGB", (10, 10), "red").save(folder / "001.png")
+    archive = _make_cbz(tmp_path, "Album", 1)
+    archive.rename(source / archive.name)
+    pipeline = MangaPipeline(
+        device="cpu", output_format="CBZ", auto_merge_mode="off_single", smart_upscale_min_dim=1,
+    )
+    out = tmp_path / "out"
+    assert len(pipeline.plan_batch(source, out)["items"]) == 1
+    result, = pipeline.process_directory(source, out)
+    assert result["pages"] == 2
+    assert Path(result["output"]).is_file()

@@ -120,6 +120,8 @@ A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída 
 
 Para ajustar o limite de um EPUB, use `--size-guard-mode auto --max-epub-mb 195`. O modo `auto` recomprime JPEGs e divide o livro em partes quando necessário. Use `compress` para apenas recomprimir, `warn` para receber um aviso ou `off` para desativar. Ao retomar uma execução anterior à guarda de tamanho, use `--size-guard-mode off` para manter a configuração do lote antigo.
 
+Se uma pasta de imagens e um arquivo tiverem o mesmo título de saída, como `Album` e `Album.cbz`, renomeie uma das entradas para processar os dois livros separadamente. O plano indica os nomes em conflito.
+
 Ao concluir um lote, consulte `OUTPUT/batch_report.md` para ver os livros, partes, páginas puladas, avisos e falhas. O `--dry-run` exibe o plano no terminal. Use `--no-report` para desativar a escrita do relatório no processamento de uma pasta.
 
 ## 2. `kira colab-run`

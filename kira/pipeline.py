@@ -908,6 +908,20 @@ class MangaPipeline:
             or (entry.is_dir() and get_image_files(entry, recursive=False))
         ])
 
+    @staticmethod
+    def _validate_distinct_titles(items: List[Path]) -> None:
+        names_by_title: Dict[str, List[str]] = {}
+        for item in items:
+            names_by_title.setdefault(item.stem, []).append(item.name)
+        collisions = [
+            ", ".join(names) for names in names_by_title.values() if len(names) > 1
+        ]
+        if collisions:
+            raise RuntimeError(
+                "Independent inputs share the same output title. Rename one input in each group: "
+                + " / ".join(collisions)
+            )
+
     def _group_directory_items(self, items: List[Path]) -> bool:
         chapter_items = any(
             re.search(r"(?:ch|chapter|cap|c)[\s_\-\.]*\d+", item.name, re.IGNORECASE)
@@ -1016,6 +1030,7 @@ class MangaPipeline:
             elif group and self.auto_merge_mode != "off_chapters":
                 add_volumes(root, root, signature(root))
             else:
+                self._validate_distinct_titles(items)
                 for item in items:
                     add_input(item, signature(item), str(item.resolve()))
         return plan
@@ -1048,6 +1063,10 @@ class MangaPipeline:
             print(f"[Kira Pipeline Warning] No manga archives or image folders found in {in_path}")
             return []
 
+        group_items = self._group_directory_items(items_to_process)
+        if not group_items or self.auto_merge_mode == "off_chapters":
+            self._validate_distinct_titles(items_to_process)
+
         store = None
         source_signature = None
         saved_mapping = None
@@ -1073,7 +1092,7 @@ class MangaPipeline:
         results: List[Dict[str, Any]] = []
 
         try:
-            if self._group_directory_items(items_to_process):
+            if group_items:
                 if self.auto_merge_mode == "off_chapters":
                     print(f"\n[Kira Pipeline] Detected {len(items_to_process)} chapter items in {in_path}; auto-merge disabled (off_chapters).")
                 elif self.auto_merge_mode == "off_single":
