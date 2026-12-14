@@ -415,3 +415,40 @@ def test_pipeline_preserves_existing_comicinfo(tmp_path, monkeypatch, source_kin
             assert "ComicInfo.xml" not in archive.namelist()
         else:
             assert archive.read("ComicInfo.xml") == comic_info
+
+
+@pytest.mark.parametrize("failure_stage", [None, "group", "item"])
+def test_process_directory_cleans_merged_volume_workdir(tmp_path, monkeypatch, failure_stage):
+    inputs = tmp_path / "chapters"
+    inputs.mkdir()
+    for name in ("Chapter_01.cbz", "Chapter_02.cbz"):
+        (inputs / name).touch()
+    temp_root = tmp_path / "temporary"
+    temp_root.mkdir()
+    monkeypatch.setattr("kira.pipeline.get_safe_temp_dir", lambda prefix: temp_root)
+    groups = []
+
+    def merge(input_dir, output_dir, **kwargs):
+        groups.append(output_dir)
+        staged = output_dir / "Book_Vol_01.cbz"
+        staged.touch()
+        if failure_stage == "group":
+            raise RuntimeError("grouping failed")
+        return [staged], {}, []
+
+    def process(item, output_dir):
+        assert item.exists()
+        if failure_stage == "item":
+            raise RuntimeError("processing failed")
+        return {"output": str(output_dir / item.name), "status": "ok"}
+
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+    monkeypatch.setattr(pipeline, "_merge_chapters_dir", merge)
+    monkeypatch.setattr(pipeline, "process_item", process)
+    results = pipeline.process_directory(inputs, tmp_path / "output")
+
+    assert len(groups) == 1
+    assert not groups[0].exists()
+    assert list(temp_root.iterdir()) == []
+    assert bool(results) == (failure_stage is None)
+    assert bool(pipeline.last_failures) == (failure_stage is not None)

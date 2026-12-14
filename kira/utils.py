@@ -66,7 +66,7 @@ def get_image_files(directory: Union[str, Path], recursive: bool = True) -> List
     for p in dir_path.glob(pattern):
         if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
             # Skip hidden files or __MACOSX
-            if not any(part.startswith('.') or part.startswith('__MACOSX') for part in p.parts):
+            if not any(part.startswith('.') or part.startswith('__MACOSX') for part in p.relative_to(dir_path).parts):
                 images.append(p)
 
     return natural_sort_filenames(images)
@@ -105,8 +105,8 @@ def get_safe_temp_dir(prefix: str = "kira_temp") -> Path:
     if is_colab():
         base = Path("/content/kira_temp")
     else:
-        # Use workspace scratch dir if present, else fallback to tempfile
-        base = Path("./scratch/kira_temp").resolve()
+        scratch = Path("scratch")
+        base = (scratch.resolve() if scratch.is_dir() else Path(tempfile.gettempdir())) / "kira_temp"
 
     target = base / f"{prefix}_{os.getpid()}"
     target.mkdir(parents=True, exist_ok=True)
