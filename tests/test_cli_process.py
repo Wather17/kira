@@ -57,3 +57,35 @@ def test_process_batch_failure_returns_nonzero_and_names_failed_item(tmp_path: P
     assert result.exit_code != 0
     assert "broken.cbz" in result.output
     assert "1 item(s) failed" in result.output
+
+
+def test_process_resume_flag_is_passed_to_pipeline(tmp_path: Path):
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"):
+        pipeline.return_value.process_item.return_value = {
+            "title": "manga", "pages": 1, "time_seconds": 1, "size_mb": 1,
+            "output": str(tmp_path / "out" / "manga.cbz"), "status": "ok",
+        }
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"), "--resume",
+        ])
+
+    assert result.exit_code == 0, result.output
+    assert pipeline.return_value.process_item.call_args.kwargs["resume"] is True
+
+
+def test_process_resume_conflict_is_a_click_error(tmp_path: Path):
+    from kira.resume import ResumeError
+
+    input_file = tmp_path / "manga.cbz"
+    input_file.touch()
+    with patch("kira.cli.MangaPipeline") as pipeline:
+        pipeline.return_value.process_item.side_effect = ResumeError("existing output conflict")
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(input_file), "-o", str(tmp_path / "out"), "--resume",
+        ])
+
+    assert result.exit_code != 0
+    assert "existing output conflict" in result.output
+    assert "Traceback" not in result.output

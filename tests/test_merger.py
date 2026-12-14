@@ -79,7 +79,8 @@ def test_merge_all_volumes_resolves_apis_once_per_run(monkeypatch):
             create_cbz_archive(ch_folder, chapters_dir / f"Chapter_{ch:02d}.cbz")
 
         out_dir = tmp_path / "volumes_out"
-        custom_map = {1: [1, 2], 2: [3, 4]}
+        # JSON manifests serialize mapping keys as strings; retries must normalize them.
+        custom_map = {"1": [1, 2], "2": [3, 4]}
         merger = VolumeMerger(manga_title="TestManga")
         res_files = merger.merge_all_volumes(chapters_dir, out_dir, mapping=custom_map)
 

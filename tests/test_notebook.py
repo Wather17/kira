@@ -51,6 +51,7 @@ def test_notebook_has_one_canonical_pipeline_configuration():
         "Canvas_Right_Margin",
         "Gamma_Correction",
         "Keep_Upscaled_CBZ",
+        "Resume_Progress",
     ):
         assert parameter in source
 
@@ -70,6 +71,7 @@ def test_notebook_configuration_matches_cli_choices():
     assert "Canvas_Top_Margin = 2.0" in source
     assert "Canvas_Bottom_Margin = 2.0" in source
     assert "AZW3" in source and "MOBI" in source
+    assert "resume=Resume_Progress" in source
 
 
 def test_notebook_has_one_fail_fast_bootstrap_with_validation():

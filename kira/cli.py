@@ -47,6 +47,7 @@ def cli():
 @click.option("--device", default=None, type=str, help="Device to run upscaling on (cuda, cpu, mps).")
 @click.option("--max-dim", default=2400, type=int, help="Maximum image dimension limit (pixels).")
 @click.option("--keep-cbz/--no-cbz", default=True, help="Save upscaled CBZ archive alongside Kindle file.")
+@click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Show verbose output (including Real-ESRGAN tile logs).")
 def process(
@@ -68,6 +69,7 @@ def process(
     device: str,
     max_dim: int,
     keep_cbz: bool,
+    resume: bool,
     workers: int,
     verbose: bool
 ):
@@ -110,18 +112,30 @@ def process(
     )
 
     if inp.is_file():
-        stats = pipeline.process_item(inp, out)
+        try:
+            stats = pipeline.process_item(inp, out, resume=resume)
+        except Exception as exc:
+            from kira.resume import ResumeError
+            if isinstance(exc, ResumeError):
+                raise click.ClickException(str(exc)) from exc
+            raise
         _print_summary([stats])
     elif inp.is_dir():
         from kira.utils import get_image_files
         direct_images = get_image_files(inp, recursive=False)
         if direct_images:
             # Single manga folder containing images directly
-            stats = pipeline.process_item(inp, out)
+            try:
+                stats = pipeline.process_item(inp, out, resume=resume)
+            except Exception as exc:
+                from kira.resume import ResumeError
+                if isinstance(exc, ResumeError):
+                    raise click.ClickException(str(exc)) from exc
+                raise
             _print_summary([stats])
         else:
             # Directory containing subdirectories or archives
-            results = pipeline.process_directory(inp, out)
+            results = pipeline.process_directory(inp, out, resume=resume)
             _print_summary(results)
             failures = getattr(pipeline, "last_failures", [])
             if failures:
@@ -257,6 +271,7 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads (default: 2 for Colab GPU).")
 @click.option("--session-name", default="kira-remote", type=str, help="Colab session name.")
 @click.option("--auto-stop/--no-stop", default=True, help="Automatically release GPU session after processing finishes.")
+@click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -274,7 +289,8 @@ def colab_run(
     tile: int,
     workers: int,
     session_name: str,
-    auto_stop: bool
+    auto_stop: bool,
+    resume: bool,
 ):
     """Provision a remote Google Colab GPU instance and run the pipeline headlessly."""
     from kira.colab_runner import run_pipeline_on_colab
@@ -309,7 +325,8 @@ def colab_run(
         canvas_left=canvas_left,
         canvas_right=canvas_right,
         session_name=session_name,
-        auto_stop=auto_stop
+        auto_stop=auto_stop,
+        resume=resume,
     )
     if not success:
         sys.exit(1)
@@ -369,7 +386,11 @@ def _print_summary(stats_list):
 
     for item in stats_list:
         status = item.get('status', 'ok')
-        status_label = "FALLBACK" if status == 'fallback' else "OK"
+        resume_state = item.get('resume_state')
+        if status == 'fallback':
+            status_label = "FALLBACK CBZ" + (" (SKIPPED)" if resume_state == "skipped" else "")
+        else:
+            status_label = {"skipped": "SKIPPED", "resumed": "RESUMED"}.get(resume_state, "OK")
         table.add_row(
             str(item['title']),
             str(item['pages']),

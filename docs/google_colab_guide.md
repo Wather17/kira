@@ -34,7 +34,11 @@ Se você preferir uma interface visual em células interativas:
 3. Execute as células sequencialmente:
    - **Célula 1**: Montagem do Google Drive (`drive.mount('/content/drive')`).
    - **Célula 2**: Bootstrap único do Kira, dependências, ferramentas de arquivo e KCC. A célula valida o checkout, as dependências, o import do pipeline e a versão do KCC antes de concluir.
-   - **Célula 3**: Formulário de configuração e execução do pipeline em lote apontando para suas pastas.
+   - **Célula 3**: Formulário de configuração e execução do pipeline em lote apontando para suas pastas. Marque `Resume_Progress` para manter o manifesto de retomada em `Kindle_Output_Folder/.kira`.
+
+Com retomada habilitada, cada item/volume concluído é validado e registrado no destino persistente. Depois de uma interrupção ou perda do runtime, execute novamente com o mesmo destino e configuração: volumes completos são verificados e pulados; o volume que estava em execução é refeito por inteiro, incluindo todas as páginas. Não há checkpoint por página. Não use duas sessões no mesmo destino ao mesmo tempo. Arquivos existentes sem correspondência comprovada no manifesto são preservados e reportados como conflito.
+
+O manifesto e os EPUBs/CBZs finais devem ficar numa pasta do Google Drive montado para sobreviver à perda da VM. Imagens temporárias extraídas/upscaled e pesos do modelo permanecem no runtime. O modo de retomada não torna a gravação no Drive transacional; em caso de arquivo parcial ou estado ilegível, o Kira falha sem substituir a saída. Um lock sem heartbeat por 15 minutos é tratado como abandonado; espere esse prazo depois da perda abrupta do runtime antes de repetir o lote.
 
 O bootstrap deve ser executado uma única vez por ambiente de execução. Em caso de falha, corrija a mensagem exibida e execute novamente em um runtime limpo.
 
