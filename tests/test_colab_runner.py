@@ -97,9 +97,15 @@ def test_remote_script_forwards_remote_drive_confirmation():
         input_path="Manga_Inputs", output_dir="Kindle_Outputs",
         model="RealESRGAN_x4plus_anime_6B", profile="K11", output_format="EPUB",
         tile=600, workers=2, confirm_drive=True,
+        drive_credentials="/content/.secrets/kira-test-adc.json",
+        drive_folder_id="drive-folder-123",
     )
     assert "confirm_drive = True" in script
     assert "command.append('--confirm-drive')" in script
+    assert "drive_credentials = '/content/.secrets/kira-test-adc.json'" in script
+    assert "command.extend(['--drive-credentials', drive_credentials])" in script
+    assert "drive_folder_id = 'drive-folder-123'" in script
+    assert "command.extend(['--drive-folder-id', drive_folder_id])" in script
 
 
 def test_remote_script_passes_zip_batch_flag_only_when_enabled():

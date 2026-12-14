@@ -102,10 +102,11 @@ def test_process_passes_explicit_drive_credentials_path(tmp_path: Path):
         result = CliRunner().invoke(cli, [
             "process", "-i", str(input_file), "-o", str(tmp_path / "out"),
             "--confirm-drive", "--drive-credentials", str(credentials_file),
+                "--drive-folder-id", "folder-123",
         ])
 
     assert result.exit_code == 0, result.output
-    verifier.assert_called_once_with(credentials_path=credentials_file)
+    verifier.assert_called_once_with(credentials_path=credentials_file, drive_folder_id="folder-123")
 
 
 def test_process_resume_conflict_is_a_click_error(tmp_path: Path):
@@ -207,6 +208,8 @@ def test_colab_run_validates_and_forwards_auto_merge_options():
             "--chapters-per-volume", "8",
             "--volume-mapping", "MyDrive/map.json",
             "--allow-estimated-fallback",
+            "--confirm-drive", "--drive-credentials", "/content/.secrets/adc.json",
+            "--drive-folder-id", "folder-123",
         ])
     assert ok.exit_code == 0, ok.output
     kwargs = mock_run.call_args.kwargs
@@ -214,6 +217,9 @@ def test_colab_run_validates_and_forwards_auto_merge_options():
     assert kwargs["chapters_per_volume"] == 8
     assert kwargs["volume_mapping"] == "MyDrive/map.json"
     assert kwargs["allow_estimated_fallback"] is True
+    assert kwargs["confirm_drive"] is True
+    assert kwargs["drive_credentials"] == "/content/.secrets/adc.json"
+    assert kwargs["drive_folder_id"] == "folder-123"
 
 
 def test_colab_run_defaults_to_l4_and_accepts_t4_and_a100():

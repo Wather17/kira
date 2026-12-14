@@ -810,6 +810,22 @@ class MangaPipeline:
                             self.remote_verifier.confirm_unit(
                                 out_dir, item_id, store.get_item(item_id)
                             )
+                            with store.locked():
+                                confirmed = store.get_item(item_id)
+                                if confirmed is None or confirmed.get("input") != fingerprint:
+                                    raise RuntimeError(f"Drive checkpoint identity changed during confirmation: {label}")
+                                confirmed.pop("remote_error", None)
+                                confirmed["status"] = (
+                                    "completed_fallback" if confirmed.get("fallback") else "completed"
+                                )
+                                store.save_item(item_id, confirmed)
+                            if self._resume_interrupt_hook:
+                                self._resume_interrupt_hook("after_local_completed")
+                            # The remote manifest must expose the final completed status too;
+                            # the earlier remote_pending checkpoint only proves artifacts.
+                            self.remote_verifier.confirm_unit(
+                                out_dir, item_id, store.get_item(item_id), require_completed=True
+                            )
                         except Exception as exc:
                             with store.locked():
                                 pending = store.get_item(item_id)
@@ -819,15 +835,6 @@ class MangaPipeline:
                             raise RuntimeError(
                                 f"Drive has not confirmed volume {label}; checkpoint remains pending: {exc}"
                             ) from exc
-                        with store.locked():
-                            confirmed = store.get_item(item_id)
-                            if confirmed is None or confirmed.get("input") != fingerprint:
-                                raise RuntimeError(f"Drive checkpoint identity changed during confirmation: {label}")
-                            confirmed.pop("remote_error", None)
-                            confirmed["status"] = (
-                                "completed_fallback" if confirmed.get("fallback") else "completed"
-                            )
-                            store.save_item(item_id, confirmed)
                         if self._resume_interrupt_hook:
                             self._resume_interrupt_hook("after_completed")
                 if _allow_bundle_expansion:
@@ -1308,6 +1315,40 @@ class MangaPipeline:
         started = time.time()
         out_dir = resolve_google_drive_path(str(output_dir))
         store = ResumeManifest(out_dir)
+        remotely_checked = {}
+        if self.remote_verifier is not None:
+            # Snapshot under the manifest lock, then perform network I/O without
+            # holding it so other volumes can continue to checkpoint.
+            with store.locked():
+                snapshot_batch = store.data.get("batch") or {}
+                snapshot_units = list(snapshot_batch.get("units") or [])
+                snapshot_records = {
+                    unit.get("id"): store.get_item(unit.get("id")) for unit in snapshot_units
+                }
+            for unit in snapshot_units:
+                item_id = unit.get("id")
+                record = snapshot_records.get(item_id)
+                label = unit.get("label", item_id)
+                if (
+                    not record
+                    or record.get("status") != "completed"
+                    or not record.get("remote_confirmation")
+                ):
+                    raise ResumeError(f"Batch volume lacks a remotely completed Drive checkpoint: {label}")
+                try:
+                    self.remote_verifier.confirm_unit(
+                        out_dir, item_id, record, require_completed=True
+                    )
+                except Exception as exc:
+                    raise ResumeError(
+                        f"Batch volume checkpoint is not remotely confirmed; ZIP withheld: {label}: {exc}"
+                    ) from exc
+                remotely_checked[item_id] = json.dumps(
+                    {key: record.get(key) for key in (
+                        "status", "input", "config", "artifacts", "remote_confirmation"
+                    )},
+                    sort_keys=True,
+                )
         with store.locked():
             batch = store.data.get("batch")
             if not isinstance(batch, dict) or not batch.get("id"):
@@ -1328,6 +1369,17 @@ class MangaPipeline:
                     raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
                 if self.remote_verifier is not None and not record.get("remote_confirmation"):
                     raise ResumeError(f"Batch volume lacks remote Drive confirmation: {unit.get('label', item_id)}")
+                if self.remote_verifier is not None:
+                    signature = json.dumps(
+                        {key: record.get(key) for key in (
+                            "status", "input", "config", "artifacts", "remote_confirmation"
+                        )},
+                        sort_keys=True,
+                    )
+                    if remotely_checked.get(item_id) != signature:
+                        raise ResumeError(
+                            f"Batch volume changed after remote Drive confirmation; ZIP withheld: {unit.get('label', item_id)}"
+                        )
                 primary = [artifact for artifact in record.get("artifacts", []) if artifact.get("kind") == "primary"]
                 predicted_parts = (record.get("result") or {}).get("output_parts") or []
                 expected_count = len(predicted_parts) or 1

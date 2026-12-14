@@ -48,6 +48,8 @@ def _build_remote_script_code(
     allow_estimated_fallback: bool = False,
     resume: bool = False,
     confirm_drive: bool = False,
+    drive_credentials: Optional[str] = None,
+    drive_folder_id: Optional[str] = None,
     zip_batch: bool = False,
     parallel_volumes: Union[int, str] = "auto",
     gpu_concurrency: Union[int, str] = "auto",
@@ -140,6 +142,8 @@ chapters_per_volume = {chapters_per_volume!r}
 allow_estimated_fallback = {allow_estimated_fallback!r}
 resume = {resume!r}
 confirm_drive = {confirm_drive!r}
+drive_credentials = {drive_credentials!r}
+drive_folder_id = {drive_folder_id!r}
 zip_batch = {zip_batch!r}
 parallel_volumes = {json.dumps(str(parsed_parallel))}
 gpu_concurrency = {json.dumps(str(parsed_gpu_concurrency))}
@@ -199,6 +203,10 @@ try:
         command.append('--resume')
     if confirm_drive:
         command.append('--confirm-drive')
+    if drive_credentials:
+        command.extend(['--drive-credentials', drive_credentials])
+    if drive_folder_id:
+        command.extend(['--drive-folder-id', drive_folder_id])
     if zip_batch:
         command.append('--zip-batch')
     res = subprocess.run(
@@ -237,6 +245,8 @@ def run_pipeline_on_colab(
     allow_estimated_fallback: bool = False,
     resume: bool = False,
     confirm_drive: bool = False,
+    drive_credentials: Optional[str] = None,
+    drive_folder_id: Optional[str] = None,
     zip_batch: bool = False,
     parallel_volumes: Union[int, str] = "auto",
     gpu_concurrency: Union[int, str] = "auto",
@@ -318,6 +328,8 @@ def run_pipeline_on_colab(
             allow_estimated_fallback=allow_estimated_fallback,
             resume=resume or confirm_drive,
             confirm_drive=confirm_drive,
+            drive_credentials=drive_credentials,
+            drive_folder_id=drive_folder_id,
             zip_batch=zip_batch,
             parallel_volumes=parsed_parallel,
             gpu_concurrency=parsed_gpu_concurrency,

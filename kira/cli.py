@@ -63,6 +63,7 @@ def cli():
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--confirm-drive/--no-confirm-drive", default=False, show_default=True, help="Require independent Google Drive verification before accepting each completed volume (implies --resume).")
 @click.option("--drive-credentials", type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path), default=None, help="Explicit Google ADC credentials file for --confirm-drive; not copied by colab-run.")
+@click.option("--drive-folder-id", type=str, default=None, help="Drive folder ID corresponding to the first mounted MyDrive folder; required for service-account credentials with a folder shared to that account.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 @click.option("--parallel-volumes", default="1", show_default=True, type=str, help="Number of volumes to process concurrently ('auto' detects GPU profile, or integer >= 1).")
 @click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
@@ -110,6 +111,7 @@ def process(
     resume: bool,
     confirm_drive: bool,
     drive_credentials: Optional[Path],
+    drive_folder_id: Optional[str],
     zip_batch: bool,
     parallel_volumes: str,
     gpu_concurrency: str,
@@ -169,7 +171,9 @@ def process(
         remote_verifier = None
         if confirm_drive:
             from kira.drive_confirmation import GoogleDriveVerifier
-            remote_verifier = GoogleDriveVerifier(credentials_path=drive_credentials)
+            remote_verifier = GoogleDriveVerifier(
+                credentials_path=drive_credentials, drive_folder_id=drive_folder_id
+            )
             if not dry_run:
                 if drive_credentials is None:
                     console.print(
@@ -435,6 +439,8 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--confirm-drive/--no-confirm-drive", default=False, show_default=True, help="Require independent Drive verification for completed volumes.")
+@click.option("--drive-credentials", type=str, default=None, help="Explicit ADC credentials file already present in the remote Colab runtime; the file is not transferred.")
+@click.option("--drive-folder-id", type=str, default=None, help="ID of the folder shared with the remote service account and matching the first mounted MyDrive folder.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
 @click.option("--parallel-volumes", default="auto", show_default=True, type=str, help="Number of volumes to process concurrently on Colab ('auto' detects GPU profile, or integer >= 1).")
 @click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
@@ -485,6 +491,8 @@ def colab_run(
     allow_estimated_fallback: bool,
     resume: bool,
     confirm_drive: bool,
+    drive_credentials: Optional[str],
+    drive_folder_id: Optional[str],
     zip_batch: bool,
     parallel_volumes: str,
     gpu_concurrency: str,
@@ -555,6 +563,8 @@ def colab_run(
         allow_estimated_fallback=allow_estimated_fallback,
         resume=resume or confirm_drive,
         confirm_drive=confirm_drive,
+        drive_credentials=drive_credentials,
+        drive_folder_id=drive_folder_id,
         zip_batch=zip_batch,
         parallel_volumes=parsed_parallel_volumes,
         gpu_concurrency=parsed_gpu_concurrency,
