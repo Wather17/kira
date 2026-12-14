@@ -352,3 +352,37 @@ def test_colab_script_forwards_write_report(enabled, flag):
         run.return_value.returncode = 0
         exec(script, {})
     assert flag in run.call_args.args[0]
+
+
+@pytest.mark.parametrize("processing_status", [0, 2])
+def test_remote_stop_failure_is_reported_even_when_processing_succeeded(processing_status, capsys):
+    import subprocess
+
+    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), \
+         patch("subprocess.run") as run, patch("subprocess.Popen") as popen:
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 1, "", "shutdown refused"),
+        ]
+        popen.return_value.stdout.readline.return_value = ""
+        popen.return_value.returncode = processing_status
+        result = run_pipeline_on_colab("Manga", "Out")
+
+    assert result is False
+    output = capsys.readouterr().out
+    assert "shutdown refused" in output
+    assert ("Remote processing exited with code 2" in output) is (processing_status != 0)
+    assert "Remote processing complete" not in output
+
+
+def test_remote_without_auto_stop_uses_processing_result():
+    import subprocess
+
+    with patch("shutil.which", return_value="/local/colab"), patch("os.path.exists", return_value=True), \
+         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+         patch("subprocess.Popen") as popen:
+        popen.return_value.stdout.readline.return_value = ""
+        popen.return_value.returncode = 0
+        assert run_pipeline_on_colab("Manga", "Out", auto_stop=False) is True
+
+    assert [call.args[0][1] for call in run.call_args_list] == ["new"]
