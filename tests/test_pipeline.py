@@ -851,6 +851,8 @@ def test_pipeline_applies_auto_levels_and_versions_resume_configuration(tmp_path
     pipeline = MangaPipeline(device="cpu", output_format="CBZ", smart_upscale_min_dim=1, auto_levels=True)
     result = pipeline.process_item(source, tmp_path / "out")
     with zipfile.ZipFile(result["output"]) as archive:
-        with archive.open("001.png") as page, Image.open(page) as image:
+        pages = [name for name in archive.namelist() if name.endswith(".png")]
+        assert len(pages) == 1
+        with archive.open(pages[0]) as page, Image.open(page) as image:
             assert image.convert("L").getextrema() == (0, 255)
     assert pipeline._resume_config_snapshot()["upscaler"]["auto_levels"] is True
