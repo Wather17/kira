@@ -113,9 +113,9 @@ def test_merge_all_volumes_does_not_use_aot_mapping_when_api_fails(monkeypatch):
         tmp_path = Path(tmp_dir)
         chapters_dir = tmp_path / "chapters"
         chapters_dir.mkdir()
-        (chapters_dir / "Death_Note_Ch_01.cbz").touch()
+        (chapters_dir / "Unknown_Series_Ch_01.cbz").touch()
 
-        merger = VolumeMerger(manga_title="Death Note")
+        merger = VolumeMerger(manga_title="Completely Unknown Manga Title 999")
         result = merger.merge_all_volumes(chapters_dir, tmp_path / "output")
 
     assert result == []
@@ -181,6 +181,8 @@ def test_builtin_catalog_files_integrity():
     import importlib.resources
     import json
 
+    from kira.merger import _normalize_catalog_title
+
     mappings_dir = importlib.resources.files("kira").joinpath("data", "mappings")
     files = {p.name: p for p in mappings_dir.iterdir() if p.name.endswith(".json")}
     expected = {
@@ -192,7 +194,9 @@ def test_builtin_catalog_files_integrity():
         "vinland_saga.json",
     }
     assert expected.issubset(files.keys())
+    assert len(files) >= 200
 
+    alias_owner: dict[str, str] = {}
     for name, entry in sorted(files.items()):
         data = json.loads(entry.read_text(encoding="utf-8"))
         assert isinstance(data.get("title"), str) and data["title"].strip(), name
@@ -214,6 +218,19 @@ def test_builtin_catalog_files_integrity():
                 assert ch not in seen_chapters, f"duplicate chapter {ch} in {name}"
                 seen_chapters.add(ch)
 
+        candidates = [data["title"], *data["aliases"]]
+        seen_norms: set[str] = set()
+        for candidate in candidates:
+            assert isinstance(candidate, str) and candidate.strip(), f"{name} has invalid alias"
+            norm = _normalize_catalog_title(candidate)
+            assert norm, f"{name} has empty normalized alias for {candidate!r}"
+            if norm in seen_norms:
+                continue
+            seen_norms.add(norm)
+            prev = alias_owner.get(norm)
+            assert prev is None or prev == name, f"normalized alias collision: {norm!r} in {prev} and {name}"
+            alias_owner[norm] = name
+
 
 def test_load_builtin_mapping_normalization_and_aot_compat():
     from kira.merger import AOT_VOLUME_MAPPING, load_builtin_mapping
@@ -230,6 +247,23 @@ def test_load_builtin_mapping_normalization_and_aot_compat():
     assert load_builtin_mapping("Vagabond") is not None
     assert load_builtin_mapping("Vinland_Saga") is not None
     assert load_builtin_mapping("Completely Unknown Manga Title 999") is None
+
+
+def test_load_builtin_mapping_returns_defensive_copy():
+    from kira.merger import _load_builtin_catalog_index, load_builtin_mapping
+
+    _load_builtin_catalog_index.cache_clear()
+    first = load_builtin_mapping("Monster")
+    assert first is not None
+    first[1].append(9999)
+    first[999] = [1]
+
+    second = load_builtin_mapping("Monster")
+    assert second is not None
+    assert 999 not in second
+    assert 9999 not in second[1]
+    assert sum(len(v) for v in second.values()) == 162
+    _load_builtin_catalog_index.cache_clear()
 
 
 def test_merge_all_volumes_uses_builtin_catalog_without_online_mapping_call(monkeypatch, tmp_path):

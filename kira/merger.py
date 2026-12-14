@@ -1,3 +1,4 @@
+import functools
 import importlib.resources
 import inspect
 import json
@@ -100,12 +101,10 @@ def _normalize_catalog_title(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
-    """Load an official volume-to-chapter mapping from the packaged local JSON catalog."""
-    normalized_query = _normalize_catalog_title(manga_title)
-    if not normalized_query:
-        return None
-
+@functools.lru_cache(maxsize=1)
+def _load_builtin_catalog_index() -> Dict[str, Dict[int, List[int]]]:
+    """Load and index the packaged local JSON catalog once per process."""
+    index: Dict[str, Dict[int, List[int]]] = {}
     try:
         mappings_dir = importlib.resources.files("kira").joinpath("data", "mappings")
         entries = sorted(
@@ -113,7 +112,7 @@ def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
             key=lambda entry: entry.name,
         )
     except Exception:
-        return None
+        return index
 
     for entry in entries:
         try:
@@ -131,13 +130,32 @@ def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
             for candidate in candidates
             if candidate
         }
-        if normalized_query in normalized_candidates:
-            volumes = payload.get("volumes") or {}
-            return {
+        volumes = payload.get("volumes")
+        if not isinstance(volumes, dict):
+            continue
+        try:
+            volume_map = {
                 int(vol_key): [int(ch) for ch in ch_list]
                 for vol_key, ch_list in sorted(volumes.items(), key=lambda kv: int(kv[0]))
             }
-    return None
+        except Exception:
+            continue
+        for normalized_name in normalized_candidates:
+            if normalized_name and normalized_name not in index:
+                index[normalized_name] = volume_map
+    return index
+
+
+def load_builtin_mapping(manga_title: str) -> Optional[Dict[int, List[int]]]:
+    """Load an official volume-to-chapter mapping from the packaged local JSON catalog."""
+    normalized_query = _normalize_catalog_title(manga_title)
+    if not normalized_query:
+        return None
+
+    cached = _load_builtin_catalog_index().get(normalized_query)
+    if cached is None:
+        return None
+    return {vol: list(chs) for vol, chs in cached.items()}
 
 
 _CHAPTER_SEPARATORS = r"[\s_\-.]*"

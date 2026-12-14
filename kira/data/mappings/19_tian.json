@@ -1,0 +1,20 @@
+{
+  "title": "19 Tian",
+  "aliases": [
+    "19 Tian",
+    "19天",
+    "19 Days",
+    "19日"
+  ],
+  "source": "MangaDex (https://mangadex.org, al:85850, 2 volumes, chapters 1-108), RELEASING series mapped through closed volume 2",
+  "volumes": {
+    "1": [
+      1,
+      51,
+      84
+    ],
+    "2": [
+      108
+    ]
+  }
+}

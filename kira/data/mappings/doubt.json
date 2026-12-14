@@ -1,0 +1,39 @@
+{
+  "title": "Doubt",
+  "aliases": [
+    "Doubt",
+    "ダウト",
+    "Rabbit Doubt"
+  ],
+  "source": "MangaDex (https://mangadex.org, al:35293, 4 volumes, chapters 1-20)",
+  "volumes": {
+    "1": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "2": [
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "3": [
+      10,
+      11,
+      12,
+      13,
+      14
+    ],
+    "4": [
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ]
+  }
+}
