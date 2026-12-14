@@ -164,6 +164,7 @@ class MangaPipeline:
         vram_low_watermark: float = 60.0,
         smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
         auto_levels: bool = False,
+        strict_chapters: bool = False,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -239,6 +240,7 @@ class MangaPipeline:
         )
 
         self.auto_merge_mode = auto_merge_mode
+        self.strict_chapters = strict_chapters
         self.volume_mapping = volume_mapping
         self.chapters_per_volume = chapters_per_volume
         self.allow_estimated_fallback = bool(allow_estimated_fallback)
@@ -248,6 +250,7 @@ class MangaPipeline:
         self._thread_item_results = threading.local()
         self._parallel_context = threading.local()
         self.last_failures: List[Dict[str, str]] = []
+        self.last_merge_warnings: List[str] = []
         self._last_item_results: List[Dict[str, Union[str, Path, int, float]]] = []
         # Tests may inject a deterministic interruption at a durable boundary.
         self._resume_interrupt_hook = None
@@ -506,8 +509,9 @@ class MangaPipeline:
         merged_vols_dir: Path,
         *,
         mapping_override: Optional[Any] = None,
+        mapping_source_override: Optional[str] = None,
         manga_title: Optional[str] = None,
-    ) -> Tuple[List[Path], Optional[Dict[int, List[int]]], List[Dict[str, Any]]]:
+    ) -> Tuple[List[Path], Optional[Dict[int, List[int]]], List[Dict[str, Any]], Optional[str]]:
         from kira.merger import VolumeMerger
 
         merger = VolumeMerger(manga_title=manga_title)
@@ -524,7 +528,13 @@ class MangaPipeline:
         if "allow_estimated_fallback" in sig_params:
             kwargs["allow_estimated_fallback"] = self.allow_estimated_fallback
 
-        volume_files = merger.merge_all_volumes(chapters_dir, merged_vols_dir, **kwargs)
+        if "strict_chapters" in sig_params:
+            kwargs["strict_chapters"] = self.strict_chapters
+        try:
+            volume_files = merger.merge_all_volumes(chapters_dir, merged_vols_dir, **kwargs)
+        finally:
+            with self._state_lock:
+                self.last_merge_warnings.extend(merger.last_warnings)
         if not volume_files:
             display_title = merger.manga_title or manga_title or chapters_dir.name
             raise RuntimeError(
@@ -533,7 +543,7 @@ class MangaPipeline:
                 "--chapters-per-volume, --allow-estimated-fallback, or --auto-merge-mode "
                 "(chunks / off_chapters / off_single)."
             )
-        return volume_files, merger.last_mapping, merger.last_plan
+        return volume_files, merger.last_mapping, merger.last_plan, mapping_source_override or merger.last_mapping_source
 
     @staticmethod
     def _combine_chapter_items_to_dir(chapter_items: List[Path], target_dir: Path) -> List[Path]:
@@ -612,11 +622,13 @@ class MangaPipeline:
                 previous_batch = store.data.get("batch") or {}
                 source_signature = input_fingerprint(input_path)
                 saved_mapping = None
+                saved_mapping_source = None
                 if (
                     previous_batch.get("input_root") == str(input_path.resolve())
                     and previous_batch.get("source_signature") == source_signature
                 ):
                     saved_mapping = previous_batch.get("grouping_mapping")
+                    saved_mapping_source = previous_batch.get("grouping_mapping_source")
                 probe_root = Path(tempfile.mkdtemp(prefix="resume_bundle_", dir=str(get_safe_temp_dir("work"))))
                 try:
                     probe_extractor = MangaExtractor(temp_dir=probe_root / "extracted")
@@ -668,10 +680,11 @@ class MangaPipeline:
                             return results[-1]
 
                         bundle_title = self._derive_bundle_title(input_path)
-                        volume_files, last_mapping, last_plan = self._merge_chapters_dir(
+                        volume_files, last_mapping, last_plan, mapping_source = self._merge_chapters_dir(
                             extracted_path,
                             probe_root / "merged_volumes",
                             mapping_override=saved_mapping,
+                            mapping_source_override=saved_mapping_source,
                             manga_title=bundle_title,
                         )
                         plan_by_output = {plan["output"]: plan for plan in last_plan}
@@ -690,6 +703,7 @@ class MangaPipeline:
                             "config_snapshot": self._resume_config_snapshot(),
                             "source_signature": source_signature,
                             "grouping_mapping": last_mapping,
+                            "grouping_mapping_source": mapping_source,
                             "grouping_plan": last_plan,
                             "units": volume_units,
                             "updated": time.time(),
@@ -819,7 +833,7 @@ class MangaPipeline:
                     print(f"[Kira Pipeline] '{input_path.name}' is a chapter bundle ({len(nested_items)} chapters). Grouping volumes (mode={self.auto_merge_mode})...")
                     bundle_title = self._derive_bundle_title(input_path)
                     merged_vols_dir = work_dir / "merged_volumes"
-                    volume_files, _, _ = self._merge_chapters_dir(
+                    volume_files, _, _, _ = self._merge_chapters_dir(
                         extracted_path,
                         merged_vols_dir,
                         manga_title=bundle_title,
@@ -863,6 +877,126 @@ class MangaPipeline:
             if not self.keep_extracted and work_dir.exists():
                 shutil.rmtree(work_dir, ignore_errors=True)
 
+    @staticmethod
+    def _directory_items(root: Path) -> List[Path]:
+        return natural_sort_filenames([
+            entry for entry in root.iterdir()
+            if (entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS)
+            or (entry.is_dir() and get_image_files(entry, recursive=False))
+        ])
+
+    def _group_directory_items(self, items: List[Path]) -> bool:
+        chapter_items = any(
+            re.search(r"(?:ch|chapter|cap|c)[\s_\-\.]*\d+", item.name, re.IGNORECASE)
+            for item in items
+        )
+        return len(items) >= 2 and (chapter_items or self.auto_merge_mode in ("chunks", "off_single"))
+
+    def plan_batch(
+        self,
+        input_dir: Union[str, Path],
+        output_dir: Union[str, Path],
+        resume: bool = False,
+    ) -> Dict[str, Any]:
+        """Preview inputs, volume grouping, audit, and completed checkpoints."""
+        from kira.merger import VolumeMerger
+        from kira.resume import ResumeManifest, input_fingerprint
+
+        root = resolve_google_drive_path(str(input_dir))
+        output = resolve_google_drive_path(str(output_dir))
+        if not root.exists():
+            raise FileNotFoundError(f"Input path not found: {root}")
+
+        store = ResumeManifest(output, create=False) if resume else None
+        config = self._resume_config_fingerprint() if resume else None
+        previous = (store.data.get("batch") or {}) if store else {}
+        plan = {"input": str(root), "output": str(output), "items": [], "warnings": [], "audits": []}
+
+        def signature(path):
+            return input_fingerprint(path) if resume else None
+
+        def add_unit(title, label, source, identity, **details):
+            skip = store is not None and store.can_skip(label, identity, config)
+            plan["items"].append({
+                "title": title, "input": str(source), **details,
+                "action": "skip (resume)" if skip else "process",
+            })
+
+        def add_volumes(directory, original, original_signature, manga_title=None):
+            merger = VolumeMerger(manga_title=manga_title)
+            mapping = self._resolved_volume_mapping()
+            mapping_source = None
+            if (
+                previous.get("input_root") == str(original.resolve())
+                and previous.get("source_signature") == original_signature
+                and previous.get("grouping_mapping")
+            ):
+                mapping = previous["grouping_mapping"]
+                mapping_source = previous.get("grouping_mapping_source")
+            volumes = merger.plan_volumes(
+                directory, mapping=mapping, mode=self.auto_merge_mode,
+                chapters_per_volume=self.chapters_per_volume,
+                allow_estimated_fallback=self.allow_estimated_fallback, strict_chapters=self.strict_chapters,
+            )
+            if not volumes:
+                warning = "\n".join(merger.last_warnings)
+                raise RuntimeError(f"No volumes planned for '{original.name}' in {self.auto_merge_mode} mode. {warning}".strip())
+            plan["warnings"].extend(merger.last_warnings)
+            plan["audits"].append({
+                "input": str(original),
+                "missing_by_volume": merger.last_audit["missing_by_volume"],
+                "orphan_files": [path.relative_to(directory.resolve()).as_posix() for path in merger.last_audit["orphan_files"]],
+            })
+            for volume in volumes:
+                title = volume["output"]
+                add_unit(
+                    title, f"{original.resolve()}::{title}", original,
+                    {"source": original_signature, "volume": volume},
+                    mapping_source=mapping_source or merger.last_mapping_source, volume=volume["volume"], chapters=volume["chapters"],
+                )
+
+        def add_input(path, identity, label):
+            if path.is_file() and path.suffix.lower() not in SUPPORTED_ARCHIVE_EXTS:
+                raise ValueError(f"Unsupported archive format: {path.suffix.lower()}")
+            if path.is_file() and path.suffix.lower() != ".pdf" and self.auto_merge_mode != "off_single":
+                with tempfile.TemporaryDirectory(prefix="kira-plan-") as scratch:
+                    archive_root, _ = MangaExtractor(scratch).extract(path)
+                    nested = self._directory_items(archive_root)
+                    if len(nested) >= 2 and not get_image_files(archive_root, recursive=False):
+                        if self.auto_merge_mode != "off_chapters":
+                            add_volumes(archive_root, path, identity, self._derive_bundle_title(path))
+                        else:
+                            for chapter in nested:
+                                add_unit(
+                                    chapter.stem, f"{path.resolve()}::{chapter.stem}", path,
+                                    {"source": identity, "chapter": chapter.name},
+                                    mapping_source="off_chapters", chapters=[chapter.name],
+                                )
+                        return
+            source = "off_single" if self.auto_merge_mode == "off_single" else "off_chapters"
+            add_unit(path.stem, label, path, identity, mapping_source=source)
+
+        if root.is_file() or get_image_files(root, recursive=False):
+            add_input(root, signature(root), str(root.resolve()))
+        else:
+            items = self._directory_items(root)
+            group = self._group_directory_items(items)
+            if self.auto_merge_mode == "off_single" and items:
+                title = (
+                    (re.sub(r"[^A-Za-z0-9_.-]+", "_", root.name).strip("._") or "Combined")
+                    if group else items[0].stem
+                )
+                add_unit(
+                    title, f"{root.resolve()}::{title}", root, signature(root),
+                    mapping_source="off_single", chapters=[item.name for item in items],
+                )
+            elif group and self.auto_merge_mode != "off_chapters":
+                add_volumes(root, root, signature(root))
+            else:
+                for item in items:
+                    add_input(item, signature(item), str(item.resolve()))
+        return plan
+
     def process_directory(
         self,
         input_dir: Union[str, Path],
@@ -878,19 +1012,12 @@ class MangaPipeline:
         out_path = resolve_google_drive_path(str(output_dir))
         out_path.mkdir(parents=True, exist_ok=True)
         self.last_failures = []
+        self.last_merge_warnings = []
 
         if not in_path.exists():
             raise FileNotFoundError(f"Input directory not found: {in_path}")
 
-        # Scan for supported archives or subdirectories
-        items_to_process = []
-        for entry in in_path.iterdir():
-            if entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS:
-                items_to_process.append(entry)
-            elif entry.is_dir() and get_image_files(entry, recursive=False):
-                items_to_process.append(entry)
-
-        items_to_process = natural_sort_filenames(items_to_process)
+        items_to_process = self._directory_items(in_path)
 
         if not items_to_process:
             print(f"[Kira Pipeline Warning] No manga archives or image folders found in {in_path}")
@@ -899,6 +1026,7 @@ class MangaPipeline:
         store = None
         source_signature = None
         saved_mapping = None
+        saved_mapping_source = None
         if resume:
             from kira.resume import ResumeManifest, input_fingerprint
             store = ResumeManifest(out_path)
@@ -909,16 +1037,17 @@ class MangaPipeline:
                 and previous_batch.get("source_signature") == source_signature
             ):
                 saved_mapping = previous_batch.get("grouping_mapping")
+                saved_mapping_source = previous_batch.get("grouping_mapping_source")
 
         # Check if the folder contains loose chapters that should be merged/combined
-        is_chapters = any(re.search(r"(?:ch|chapter|cap|c)[\s_\-\.]*\d+", item.name, re.IGNORECASE) for item in items_to_process)
         grouped_chapters = False
         grouping_mapping = None
+        grouping_mapping_source = None
         grouping_plan = []
         temp_dirs_to_clean: List[Path] = []
 
         try:
-            if len(items_to_process) >= 2 and (is_chapters or self.auto_merge_mode in ("chunks", "off_single")):
+            if self._group_directory_items(items_to_process):
                 if self.auto_merge_mode == "off_chapters":
                     print(f"\n[Kira Pipeline] Detected {len(items_to_process)} chapter items in {in_path}; auto-merge disabled (off_chapters).")
                 elif self.auto_merge_mode == "off_single":
@@ -934,10 +1063,11 @@ class MangaPipeline:
                     merged_vols_dir = Path(tempfile.mkdtemp(prefix="auto_merged_", dir=str(get_safe_temp_dir("auto_merged_vols"))))
                     temp_dirs_to_clean.append(merged_vols_dir)
                     try:
-                        volume_files, grouping_mapping, grouping_plan = self._merge_chapters_dir(
+                        volume_files, grouping_mapping, grouping_plan, grouping_mapping_source = self._merge_chapters_dir(
                             in_path,
                             merged_vols_dir,
                             mapping_override=saved_mapping,
+                            mapping_source_override=saved_mapping_source,
                         )
                     except Exception as exc:
                         print(f"[Kira Pipeline Error] {exc}")
@@ -965,6 +1095,7 @@ class MangaPipeline:
                     "config_snapshot": self._resume_config_snapshot(),
                     "source_signature": source_signature,
                     "grouping_mapping": grouping_mapping,
+                    "grouping_mapping_source": grouping_mapping_source,
                     "grouping_plan": grouping_plan,
                     "units": units,
                     "updated": time.time(),

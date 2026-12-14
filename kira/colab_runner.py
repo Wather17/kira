@@ -54,6 +54,8 @@ def _build_remote_script_code(
     vram_low_watermark: float = 60.0,
     smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
     auto_levels: bool = False,
+    dry_run: bool = False,
+    strict_chapters: bool = False,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
     smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
@@ -110,6 +112,8 @@ tile = {json.dumps(tile)}
 workers = {json.dumps(workers)}
 smart_upscale_min_dim = {smart_upscale_min_dim}
 auto_levels = {bool(auto_levels)!r}
+dry_run = {bool(dry_run)!r}
+strict_chapters = {bool(strict_chapters)!r}
 cropping = {json.dumps(cropping)}
 preserve_margin = {json.dumps(preserve_margin)}
 canvas_enabled = {canvas_enabled!r}
@@ -170,6 +174,10 @@ try:
         ])
     if auto_levels:
         command.append('--auto-levels')
+    if strict_chapters:
+        command.append('--strict-chapters')
+    if dry_run:
+        command.append('--dry-run')
     if resume:
         command.append('--resume')
     if zip_batch:
@@ -217,6 +225,8 @@ def run_pipeline_on_colab(
     vram_low_watermark: float = 60.0,
     smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
     auto_levels: bool = False,
+    dry_run: bool = False,
+    strict_chapters: bool = False,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
@@ -265,6 +275,8 @@ def run_pipeline_on_colab(
             workers=workers,
             smart_upscale_min_dim=smart_upscale_min_dim,
             auto_levels=auto_levels,
+            dry_run=dry_run,
+            strict_chapters=strict_chapters,
             cropping=cropping,
             preserve_margin=preserve_margin,
             canvas_enabled=canvas_enabled,

@@ -297,3 +297,42 @@ def test_cli_passes_auto_levels(tmp_path):
                 result = CliRunner().invoke(cli, [*command, *flags])
                 assert result.exit_code == 0, result.output
                 assert handler.call_args.kwargs["auto_levels"] is enabled
+
+
+def test_dry_run_prints_plan_and_skips_conversion(tmp_path):
+    source = tmp_path / "input"
+    source.mkdir()
+    output = tmp_path / "out"
+    with patch("kira.cli.MangaPipeline") as pipeline:
+        instance = pipeline.return_value
+        instance.plan_batch.return_value = {
+            "items": [{"title": "Volume 01", "mapping_source": "wikipedia", "action": "skip (resume)"}],
+            "warnings": ["Missing chapters in volume 01: 3"],
+        }
+        result = CliRunner().invoke(cli, [
+            "process", "-i", str(source), "-o", str(output), "--dry-run", "--strict-chapters", "--resume",
+        ])
+        assert result.exit_code == 0, result.output
+        assert "wikipedia" in result.output and "Missing chapters" in result.output
+        instance.plan_batch.assert_called_once_with(source, output, resume=True)
+        instance.process_directory.assert_not_called()
+        instance.process_item.assert_not_called()
+        assert pipeline.call_args.kwargs["strict_chapters"] is True
+
+
+def test_colab_run_forwards_chapter_audit_flags():
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as run:
+        result = CliRunner().invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out", "--dry-run", "--strict-chapters"])
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["dry_run"] and run.call_args.kwargs["strict_chapters"]
+
+
+def test_merge_volumes_forwards_strict_chapters(tmp_path):
+    source = tmp_path / "input"
+    source.mkdir()
+    with patch("kira.merger.VolumeMerger") as merger:
+        merger.return_value.merge_all_volumes.side_effect = ValueError("Orphan chapter files: Chapter_999.cbz")
+        result = CliRunner().invoke(cli, ["merge-volumes", "-i", str(source), "-o", str(tmp_path / "out"), "--strict-chapters"])
+    assert result.exit_code == 1
+    assert "Orphan chapter files" in result.output
+    assert merger.return_value.merge_all_volumes.call_args.kwargs["strict_chapters"] is True

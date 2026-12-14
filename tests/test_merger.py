@@ -407,3 +407,53 @@ def test_merge_pdf_chapters(tmp_path):
     volume = merger.merge_chapter_group(1, matches, tmp_path / "volumes", meta={}, vol_covers={})
     with zipfile.ZipFile(volume) as archive:
         assert sum(name.endswith(".jpg") for name in archive.namelist()) == 2
+
+
+def test_audit_missing_and_orphan_chapters_before_merge(tmp_path, monkeypatch, capsys):
+    from kira.providers import OnlineMangaProvider
+
+    source = tmp_path / "Manga"
+    source.mkdir()
+    for chapter in (1, 2, 4, 999):
+        folder = source / f"Chapter_{chapter:03d}"
+        folder.mkdir()
+        Image.new("L", (10, 10), "white").save(folder / "001.png")
+    mapping = {1: [1, 2, 3, 4], 2: [5, 6]}
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", lambda title: {})
+
+    merger = VolumeMerger("Manga")
+    audit = merger.audit_mapping(source, mapping)
+    assert audit["missing_by_volume"] == {1: [3]}
+    assert audit["orphan_files"] == [source / "Chapter_999"]
+    assert len(audit["matched_by_volume"][1]) == 3
+    with pytest.raises(ValueError, match="Missing chapters.*3"):
+        merger.merge_all_volumes(source, tmp_path / "strict", mapping=mapping, strict_chapters=True)
+    assert not (tmp_path / "strict").exists()
+
+    merged = merger.merge_all_volumes(source, tmp_path / "volumes", mapping=mapping)
+    assert len(merged) == 1
+    assert merger.last_audit == audit
+    log = capsys.readouterr().out
+    assert "Missing chapters in volume 01: 3" in log
+    assert "Orphan chapter files: Chapter_999" in log
+
+
+@pytest.mark.parametrize("wiki,expected", [(True, "wikipedia"), (False, "mangadex")])
+def test_volume_plan_records_actual_online_mapping_source(tmp_path, monkeypatch, wiki, expected):
+    from kira.providers import OnlineMangaProvider
+
+    mapping = {1: [1]}
+    (tmp_path / "Chapter_001.cbz").touch()
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
+    monkeypatch.setattr(
+        OnlineMangaProvider, "fetch_wikipedia_volume_mapping", lambda title, meta: mapping if wiki else None,
+    )
+    monkeypatch.setattr(OnlineMangaProvider, "_resolve_mangadex_candidates", lambda *args, **kwargs: [{"id": "test"}])
+    monkeypatch.setattr(OnlineMangaProvider, "_request_with_retry", lambda *args: type(
+        "Response", (), {"status_code": 200, "json": lambda self: {"volumes": {}}},
+    )())
+    monkeypatch.setattr(OnlineMangaProvider, "_parse_mangadex_aggregate", lambda values: mapping)
+    merger = VolumeMerger("Unknown Test Series")
+    assert len(merger.plan_volumes(tmp_path)) == 1
+    assert merger.last_mapping_source == expected

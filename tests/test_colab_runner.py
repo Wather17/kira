@@ -313,3 +313,15 @@ def test_remote_script_passes_auto_levels(enabled):
         run.return_value.returncode = 0
         exec(script, {})
     assert ("--auto-levels" in run.call_args.args[0]) is enabled
+
+
+def test_colab_script_passes_dry_run_and_strict_chapters():
+    script = _build_remote_script_code(
+        "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
+        dry_run=True, strict_chapters=True,
+    )
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    command = run.call_args.args[0]
+    assert "--dry-run" in command and "--strict-chapters" in command

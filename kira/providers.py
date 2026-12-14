@@ -1,7 +1,7 @@
 import re
 import time
 import requests
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Union
 from pathlib import Path
 import shutil
 
@@ -524,11 +524,13 @@ class OnlineMangaProvider:
         cls,
         manga_title: str,
         meta: Optional[Dict[str, Any]] = None,
-    ) -> Optional[Dict[int, List[int]]]:
+        *,
+        with_source: bool = False,
+    ) -> Optional[Union[Dict[int, List[int]], Tuple[Dict[int, List[int]], str]]]:
         """Fetch official volume-to-chapter breakdown using Wikipedia first, then disambiguated MangaDex."""
         wiki_mapping = cls.fetch_wikipedia_volume_mapping(manga_title, meta=meta)
         if wiki_mapping:
-            return wiki_mapping
+            return (wiki_mapping, "wikipedia") if with_source else wiki_mapping
 
         try:
             candidates = cls._resolve_mangadex_candidates(manga_title, meta=meta, limit=10)
@@ -544,7 +546,7 @@ class OnlineMangaProvider:
                     continue
                 volume_mapping = cls._parse_mangadex_aggregate(agg_res.json().get("volumes", {}))
                 if volume_mapping:
-                    return volume_mapping
+                    return (volume_mapping, "mangadex") if with_source else volume_mapping
 
             return None
 
