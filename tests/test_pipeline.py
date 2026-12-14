@@ -373,3 +373,45 @@ def test_pipeline_directory_off_chapters_off_single_and_custom_mapping(monkeypat
     res_map = p_map.process_directory(chapters_dir, out_map)
     assert len(res_map) == 1
     assert (out_map / "LooseSeries_Vol_01.cbz").is_file()
+
+
+@pytest.mark.parametrize("source_kind", ["cbz", "folder", "without_metadata"])
+def test_pipeline_preserves_existing_comicinfo(tmp_path, monkeypatch, source_kind):
+    import zipfile
+
+    pages = tmp_path / "book"
+    pages.mkdir()
+    Image.new("RGB", (8, 12), "white").save(pages / "page.png")
+    comic_info = b"<ComicInfo><Title>The real title</Title></ComicInfo>"
+    source = pages
+    if source_kind == "cbz":
+        (pages / "ComicInfo.xml").write_bytes(comic_info)
+        source = create_cbz_archive(pages, tmp_path / "book.cbz")
+    elif source_kind == "folder":
+        (pages / "comicinfo.xml").write_bytes(comic_info)
+
+    output = tmp_path / "output"
+    pipeline = MangaPipeline(
+        device="cpu", kindle_profile="KPW5", output_format="EPUB",
+        workers=1, keep_upscaled_cbz=True,
+    )
+    pipeline.upscaler.upscaler = "FALLBACK"
+    pipeline.converter.kcc_bin = None
+    convert = pipeline.converter.convert
+
+    def check_then_convert(input_path, output_dir, title):
+        copied = input_path / "ComicInfo.xml"
+        if source_kind == "without_metadata":
+            assert not copied.exists()
+        else:
+            assert copied.read_bytes() == comic_info
+        return convert(input_path, output_dir, title)
+
+    monkeypatch.setattr(pipeline.converter, "convert", check_then_convert)
+    stats = pipeline.process_item(source, output, temp_dir=tmp_path / "work")
+    assert stats["pages"] == 1
+    with zipfile.ZipFile(output / "upscaled_cbz" / "book_upscaled.cbz") as archive:
+        if source_kind == "without_metadata":
+            assert "ComicInfo.xml" not in archive.namelist()
+        else:
+            assert archive.read("ComicInfo.xml") == comic_info

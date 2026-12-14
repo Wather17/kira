@@ -494,7 +494,16 @@ class MangaPipeline:
             print(f"[Kira Pipeline] Extracted {page_count} pages.")
 
             # 2. Upscale
-            upscaled_images = self.upscaler.upscale_batch(raw_images, upscaled_dir)
+            self.upscaler.upscale_batch(raw_images, upscaled_dir)
+            comic_info = extracted_path / "ComicInfo.xml"
+            if not comic_info.is_file():
+                comic_info = min(
+                    (path for path in extracted_path.iterdir()
+                     if path.name.casefold() == "comicinfo.xml" and path.is_file()),
+                    default=None,
+                )
+            if comic_info is not None:
+                shutil.copy2(comic_info, upscaled_dir / "ComicInfo.xml")
 
             # Option to output upscaled CBZ alongside Kindle file
             if self.keep_upscaled_cbz and self.converter.output_format != 'CBZ':

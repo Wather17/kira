@@ -20,7 +20,7 @@ class MangaMetadata:
         self.series = series
         self.number = str(number) if number is not None else ""
         self.author = author
-        self.summary = summary or f"{series} Volume {number}" if number else series
+        self.summary = summary or (f"{series} Volume {self.number}" if self.number else series)
         self.manga = manga
 
     def to_xml(self) -> str:
@@ -86,7 +86,7 @@ def optimize_volume_structure(
         set_custom_cover(volume_dir, custom_cover)
 
     # Generate metadata
-    vol_title = f"{series_name} Vol. {volume_number:02d}" if volume_number else series_name
+    vol_title = f"{series_name} Vol. {volume_number:02d}" if volume_number is not None else series_name
     meta = MangaMetadata(
         title=vol_title,
         series=series_name,
