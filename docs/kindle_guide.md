@@ -88,6 +88,8 @@ O formato padrão gerado pelo Kira é o **`.epub`**. A Amazon descontinuou o for
 
 ---
 
+O Send to Kindle para Web recebe arquivos de até 200 MB. A guarda do Kira usa um orçamento padrão de 195 MB decimais e tenta reduzir os JPEGs em três passos de qualidade (90, 82 e 75). Se necessário, gera EPUBs numerados em ordem de leitura. Envie cada parte separadamente. Se uma única página com os recursos do livro já superar o limite, o Kira preserva o EPUB e mostra um aviso. [Documentação do Send to Kindle](https://digprjsurvey.amazon.co.uk/csad/help/node/G5WYD9SAF7PGXRNA)
+
 ### Método 2: Transferência via Cabo USB (Sem Internet)
 Se você preferir transferir arquivos offline sem usar a nuvem da Amazon:
 

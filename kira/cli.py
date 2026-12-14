@@ -12,6 +12,7 @@ from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
 from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES, parse_concurrency_option
 from kira.resources import GovernorConfig
 from kira.converter import KINDLE_PROFILES, PROFILE_ALIASES, KindleConverter
+from kira.size_guard import DEFAULT_MAX_EPUB_MB, SIZE_GUARD_MODES, SizeGuardConfig
 from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MODEL_URLS, MangaUpscaler
 from kira.utils import is_colab, resolve_google_drive_path
 
@@ -75,6 +76,10 @@ def cli():
               help="Clean washed-out scans with automatic black and white levels.")
 @click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
 @click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
+@click.option("--size-guard-mode", default="auto", type=click.Choice(SIZE_GUARD_MODES), show_default=True,
+              help="Policy for EPUB files over the upload budget.")
+@click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
+              help="EPUB size budget in decimal MB. Use 0 or less to disable.")
 def process(
     input_path: str,
     output_dir: str,
@@ -110,6 +115,8 @@ def process(
     auto_levels: bool,
     strict_chapters: bool,
     dry_run: bool,
+    size_guard_mode: str,
+    max_epub_mb: float,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -139,6 +146,7 @@ def process(
         raise click.ClickException("--canvas currently requires --format EPUB")
 
     try:
+        SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
         parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
         GovernorConfig(
@@ -165,6 +173,8 @@ def process(
             canvas=canvas,
             auto_merge_mode=auto_merge_mode,
             strict_chapters=strict_chapters,
+            size_guard_mode=size_guard_mode,
+            max_epub_mb=max_epub_mb,
             volume_mapping=volume_mapping,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
@@ -410,6 +420,10 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
               help="Clean washed-out scans with automatic black and white levels.")
 @click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
 @click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
+@click.option("--size-guard-mode", default="auto", type=click.Choice(SIZE_GUARD_MODES), show_default=True,
+              help="Policy for EPUB files over the upload budget.")
+@click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
+              help="EPUB size budget in decimal MB. Use 0 or less to disable.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -430,6 +444,8 @@ def colab_run(
     auto_levels: bool,
     strict_chapters: bool,
     dry_run: bool,
+    size_guard_mode: str,
+    max_epub_mb: float,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -451,6 +467,7 @@ def colab_run(
     if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
         raise click.ClickException("--chapters-per-volume must be > 0 when --auto-merge-mode chunks is selected.")
     try:
+        SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
         parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
         GovernorConfig(
@@ -498,6 +515,8 @@ def colab_run(
         auto_merge_mode=auto_merge_mode,
         strict_chapters=strict_chapters,
         dry_run=dry_run,
+        size_guard_mode=size_guard_mode,
+        max_epub_mb=max_epub_mb,
         volume_mapping=volume_mapping,
         chapters_per_volume=chapters_per_volume,
         allow_estimated_fallback=allow_estimated_fallback,
@@ -595,14 +614,17 @@ def _print_summary(stats_list):
             status_label = "FALLBACK CBZ" + (" (SKIPPED)" if resume_state == "skipped" else "")
         else:
             status_label = {"skipped": "SKIPPED", "resumed": "RESUMED"}.get(resume_state, "OK")
-        table.add_row(
-            str(item['title']),
-            str(item['pages']),
-            f"{item['time_seconds']:.1f}",
-            f"{item['size_mb']:.2f}",
-            Path(str(item['output'])).name,
-            status_label
-        )
+        if item.get("size_warning"):
+            status_label += " (SIZE WARNING)"
+        for output in item.get("output_parts") or [item]:
+            table.add_row(
+                str(item['title']),
+                str(output['pages']),
+                f"{item['time_seconds']:.1f}",
+                f"{output['size_mb']:.2f}",
+                Path(str(output['output'])).name,
+                status_label,
+            )
     console.print("\n")
     console.print(table)
 

@@ -25,6 +25,7 @@ from kira.resources import (
     GpuProfile,
     detect_gpu_profile,
 )
+from kira.size_guard import BYTES_PER_MB, DEFAULT_MAX_EPUB_MB, SizeGuardConfig, enforce_epub_size_limit
 from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MangaUpscaler
 from kira.utils import (
     SUPPORTED_ARCHIVE_EXTS,
@@ -165,6 +166,8 @@ class MangaPipeline:
         smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
         auto_levels: bool = False,
         strict_chapters: bool = False,
+        size_guard_mode: str = "auto",
+        max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -241,6 +244,7 @@ class MangaPipeline:
 
         self.auto_merge_mode = auto_merge_mode
         self.strict_chapters = strict_chapters
+        self.size_guard = SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         self.volume_mapping = volume_mapping
         self.chapters_per_volume = chapters_per_volume
         self.allow_estimated_fallback = bool(allow_estimated_fallback)
@@ -410,24 +414,35 @@ class MangaPipeline:
         if used_fallback:
             print("[Kira Pipeline Warning] KCC conversion failed or unavailable; output is a plain CBZ (not Kindle-adapted).")
 
+        guard = enforce_epub_size_limit(kindle_output_file, self.size_guard)
+        output_bytes = sum(path.stat().st_size for path in guard.paths if path.is_file())
+        file_size_mb = output_bytes / (1024 * 1024)
         elapsed = time.time() - start_time
-        file_size_mb = (
-            kindle_output_file.stat().st_size / (1024 * 1024)
-            if kindle_output_file.exists() and kindle_output_file.is_file()
-            else 0.0
-        )
 
         stats = {
             'title': input_path.stem,
             'input': str(input_path),
-            'output': str(kindle_output_file),
+            'output': str(guard.paths[0]),
             'pages': page_count,
             'skipped_ai_pages': skipped_ai_pages,
             'time_seconds': round(elapsed, 2),
             'size_mb': round(file_size_mb, 2),
+            'size_bytes': output_bytes,
+            'size_guard_action': guard.action,
+            'size_warning': guard.warning,
             'status': 'fallback' if used_fallback else 'ok'
         }
-        print(f"[Kira Pipeline] Completed '{input_path.stem}' in {elapsed:.1f}s -> {kindle_output_file.name} ({file_size_mb:.2f} MB)")
+        if guard.action == "split":
+            parts = []
+            for path, pages in zip(guard.paths, guard.part_pages):
+                size = path.stat().st_size
+                parts.append({
+                    "output": str(path), "pages": pages,
+                    "size_bytes": size, "size_mb": round(size / BYTES_PER_MB, 2),
+                })
+            stats["output_parts"] = parts
+        filenames = ", ".join(path.name for path in guard.paths)
+        print(f"[Kira Pipeline] Completed '{input_path.stem}' in {elapsed:.1f}s -> {filenames} ({file_size_mb:.2f} MB)")
         return stats
 
     def _resume_config_snapshot(self) -> dict:
@@ -485,6 +500,10 @@ class MangaPipeline:
             config["upscaler"]["smart_upscale_min_dim"] = self.upscaler.smart_upscale_min_dim
         if self.upscaler.auto_levels:
             config["upscaler"]["auto_levels"] = True
+        if self.converter.output_format == "EPUB" and self.size_guard.mode != "off" and self.size_guard.max_epub_mb > 0:
+            config["converter"]["size_guard"] = {
+                "mode": self.size_guard.mode, "max_epub_mb": self.size_guard.max_epub_mb,
+            }
         return config
 
     def _resolved_volume_mapping(self) -> Optional[Union[Path, Dict[int, List[int]]]]:
@@ -1222,17 +1241,21 @@ class MangaPipeline:
                 if record.get("fallback") or record.get("effective_format") != record.get("requested_format"):
                     raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
                 primary = [artifact for artifact in record.get("artifacts", []) if artifact.get("kind") == "primary"]
-                if len(primary) != 1:
-                    raise ResumeError(f"Batch item has no unique primary artifact: {unit.get('label', item_id)}")
-                artifact = primary[0]
-                path = Path(artifact["path"])
-                actual = validate_artifact(path, artifact.get("pages"))
-                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
-                    raise ResumeError(f"Batch artifact changed after completion; preserving it: {path}")
-                member = path.name
-                if Path(member).name != member or member in {"", ".", ".."} or "/" in member or "\\" in member:
-                    raise ResumeError(f"Unsafe batch artifact name: {member!r}")
-                artifacts.append({**artifact, "member": member, "unit_id": item_id})
+                predicted_parts = (record.get("result") or {}).get("output_parts") or []
+                expected_count = len(predicted_parts) or 1
+                if len(primary) != expected_count or (
+                    predicted_parts and [item["path"] for item in primary] != [part["output"] for part in predicted_parts]
+                ):
+                    raise ResumeError(f"Batch item has an incomplete or ambiguous set of primary artifacts: {unit.get('label', item_id)}")
+                for artifact in primary:
+                    path = Path(artifact["path"])
+                    actual = validate_artifact(path, artifact.get("pages"))
+                    if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                        raise ResumeError(f"Batch artifact changed after completion; preserving it: {path}")
+                    member = path.name
+                    if member in {"", ".", ".."} or "/" in member or "\\" in member:
+                        raise ResumeError(f"Unsafe batch artifact name: {member!r}")
+                    artifacts.append({**artifact, "member": member, "unit_id": item_id})
 
             members = [artifact["member"] for artifact in artifacts]
             if len(set(members)) != len(members):

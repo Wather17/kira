@@ -67,6 +67,8 @@ Use `Auto_Levels_EInk = True` para limpar scans antigos ou amarelados. Com `Gray
 
 Marque `Dry_Run` para visualizar itens, mapeamento, avisos de capítulos e a ação de retomada antes do upscale. `Strict_Chapters` transforma lacunas na faixa local ou capítulos órfãos em falha de agrupamento. No terminal, passe `--dry-run` e `--strict-chapters` para `kira colab-run`.
 
+`Size_Guard_Mode` e `Max_EPUB_MB` controlam a saída EPUB. Por padrão, o Kira mantém cada arquivo em até 195 MB quando possível e guarda todas as partes no manifesto de retomada e no ZIP do lote.
+
 Na seção **Paralelismo de Volumes e Governador de VRAM** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
 - `Parallel_Volumes = "auto"` e `GPU_Concurrency = "auto"` detectam a GPU do runtime automaticamente:
   - **T4 (16 GB)**: `2` volumes em paralelo / `1` slot GPU (overlap GPU×CPU puro — enquanto o Volume 1 converte no KCC/Canvas/CBZ na CPU, o Volume 2 já inicia o upscale na GPU).

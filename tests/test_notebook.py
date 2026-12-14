@@ -152,3 +152,11 @@ def test_notebook_dry_run_branches_before_processing():
     assert "strict_chapters=Strict_Chapters" in source
     assert "if Dry_Run:\n    plan = pipeline.plan_batch(" in source
     assert "else:\n    results = pipeline.process_directory(" in source
+
+
+def test_notebook_exposes_epub_size_guard():
+    source = _config_cells()[0]
+    assert 'Size_Guard_Mode = "auto" #@param ["auto", "compress", "warn", "off"]' in source
+    assert 'Max_EPUB_MB = 195 #@param {type:"number"}' in source
+    assert "size_guard_mode=Size_Guard_Mode" in source
+    assert "max_epub_mb=Max_EPUB_MB" in source
