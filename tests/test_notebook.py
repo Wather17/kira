@@ -282,9 +282,17 @@ def test_notebook_form_has_seven_sections_placeholders_and_inline_help():
         assert batch_param not in section2_to_3
         assert batch_param in section6_to_7
 
-    assert 'Manga_Input_Folder = "MyDrive/Manga_Inputs" #@param {type:"string", placeholder:"ex: MyDrive/Manga_Inputs"}' in source
-    assert 'Kindle_Output_Folder = "MyDrive/Kindle_Outputs" #@param {type:"string", placeholder:"ex: MyDrive/Kindle_Outputs"}' in source
-    assert 'Volume_Mapping_File = "" #@param {type:"string", placeholder:"ex: MyDrive/mapeamento.json (opcional)"}' in source
+    assert 'Manga_Input_Folder = "MyDrive/Manga_Inputs" #@param {"type":"string", "placeholder":"ex: MyDrive/Manga_Inputs"}' in source
+    assert 'Kindle_Output_Folder = "MyDrive/Kindle_Outputs" #@param {"type":"string", "placeholder":"ex: MyDrive/Kindle_Outputs"}' in source
+    assert 'Volume_Mapping_File = "" #@param {"type":"string", "placeholder":"ex: MyDrive/mapeamento.json (opcional)"}' in source
+
+    for line in lines:
+        if "#@param {" in line:
+            spec = line.split("#@param ", 1)[1].strip()
+            if "placeholder" in spec or "," in spec:
+                parsed = json.loads(spec)
+                assert parsed["type"] == "string"
+                assert parsed["placeholder"]
 
     coupled_second_params = {
         "Canvas_Bottom_Margin",
