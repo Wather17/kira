@@ -1026,3 +1026,83 @@ def test_explicit_chapter_prefix_and_shorthand_trigger_grouping(tmp_path):
     plan = pipeline.plan_batch(tmp_path, tmp_path / "output")
     assert len(plan["items"]) == 1
     assert plan["items"][0]["chapters"] == ["Story_Chapter_01", "Story_C02"]
+
+
+def _make_title_folder(root, name):
+    folder = root / name
+    folder.mkdir(parents=True)
+    Image.new("RGB", (8, 8), "white").save(folder / "001.png")
+    return folder
+
+
+def test_manual_entry_selection_is_exact_and_blank_keeps_full_batch(tmp_path):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    for title in ("Alpha", "Alpha Plus", "Beta"):
+        _make_title_folder(source, title)
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+
+    all_plan = pipeline.plan_batch(source, tmp_path / "all")
+    selected_plan = pipeline.plan_batch(source, tmp_path / "one", selected_items='["Alpha"]')
+
+    assert all_plan["selected_entries"] == ["Alpha", "Alpha Plus", "Beta"]
+    assert selected_plan["selected_entries"] == ["Alpha"]
+    assert [item["title"] for item in selected_plan["items"]] == ["Alpha"]
+
+
+def test_manual_entry_selection_processes_disjoint_sessions_into_separate_outputs(tmp_path):
+    import zipfile
+
+    source = tmp_path / "inputs"
+    source.mkdir()
+    for title in ("Alpha", "Beta"):
+        _make_title_folder(source, title)
+    pipeline_a = MangaPipeline(device="cpu", output_format="CBZ", scale=1, smart_upscale_min_dim=1)
+    pipeline_b = MangaPipeline(device="cpu", output_format="CBZ", scale=1, smart_upscale_min_dim=1)
+    output_a = tmp_path / "outputs-a"
+    output_b = tmp_path / "outputs-b"
+    result_a = pipeline_a.process_directory(source, output_a, zip_batch=True, selected_items=["Alpha"])
+    result_b = pipeline_b.process_directory(source, output_b, zip_batch=True, selected_items=["Beta"])
+
+    assert result_a[0]["title"] == "Alpha"
+    assert result_b[0]["title"] == "Beta"
+    assert result_a[0]["output"] != result_b[0]["output"]
+    assert Path(result_a[0]["output"]).parent == output_a
+    assert Path(result_b[0]["output"]).parent == output_b
+    with zipfile.ZipFile(result_a[0]["output"]) as archive:
+        assert len([name for name in archive.namelist() if name.endswith(".png")]) == 1
+    with zipfile.ZipFile(result_b[0]["output"]) as archive:
+        assert len([name for name in archive.namelist() if name.endswith(".png")]) == 1
+    with zipfile.ZipFile(result_a[-1]["output"]) as archive:
+        assert archive.namelist() == ["Alpha.cbz"]
+    with zipfile.ZipFile(result_b[-1]["output"]) as archive:
+        assert archive.namelist() == ["Beta.cbz"]
+
+
+def test_invalid_manual_selection_fails_before_output_or_processing(tmp_path):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    _make_title_folder(source, "Alpha")
+    output = tmp_path / "must-not-be-created"
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+
+    with patch.object(pipeline, "process_item") as process:
+        with pytest.raises(ValueError, match="exactly match supported direct input entries"):
+            pipeline.process_directory(source, output, selected_items=["alpha"])
+        process.assert_not_called()
+    assert not output.exists()
+
+
+def test_manual_selection_rejects_ambiguous_flat_chapter_group(tmp_path):
+    source = tmp_path / "chapters"
+    source.mkdir()
+    for name in ("Story_Chapter_01", "Story_Chapter_02"):
+        _make_title_folder(source, name)
+    output = tmp_path / "must-not-be-created"
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+
+    with pytest.raises(ValueError, match="grouped as loose chapters"):
+        pipeline.plan_batch(source, output, selected_items='["Story_Chapter_01"]')
+    with pytest.raises(ValueError, match="grouped as loose chapters"):
+        pipeline.process_directory(source, output, selected_items='["Story_Chapter_01"]')
+    assert not output.exists()
