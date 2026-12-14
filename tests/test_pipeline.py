@@ -827,3 +827,13 @@ def test_pipeline_supports_pdf_file_and_batch(tmp_path, monkeypatch):
         assert result["pages"] == 2
         assert Path(result["output"]).is_file()
         assert Path(result["output"]).suffix == ".cbz"
+
+
+def test_pipeline_records_smart_upscale_summary(tmp_path):
+    source = _make_cbz(tmp_path, "Volume_01", 2)
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ", smart_upscale_min_dim=300)
+    with patch.object(pipeline.upscaler, "_load_model") as load:
+        result = pipeline.process_item(source, tmp_path / "out")
+    load.assert_not_called()
+    assert result["skipped_ai_pages"] == 2
+    assert pipeline._resume_config_snapshot()["upscaler"]["smart_upscale_min_dim"] == 300

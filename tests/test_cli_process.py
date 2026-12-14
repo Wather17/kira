@@ -265,3 +265,20 @@ def test_colab_run_validates_and_forwards_parallel_and_vram_options():
     assert kwargs["adaptive_vram"] is False
     assert kwargs["vram_high_watermark"] == 82.0
     assert kwargs["vram_low_watermark"] == 58.0
+
+
+def test_cli_forwards_smart_upscale_threshold(tmp_path):
+    source = tmp_path / "input.cbz"
+    source.touch()
+    commands = (
+        (["process", "-i", str(source), "-o", str(tmp_path / "out")], "kira.cli.MangaPipeline"),
+        (["colab-run", "-i", "Manga", "-o", "Out"], "kira.colab_runner.run_pipeline_on_colab"),
+    )
+    for command, target in commands:
+        with patch(target) as handler, patch("kira.cli._print_summary"):
+            result = CliRunner().invoke(cli, [*command, "--smart-upscale-min-dim", "0"])
+            assert result.exit_code == 0, result.output
+            assert handler.call_args.kwargs["smart_upscale_min_dim"] == 0
+            result = CliRunner().invoke(cli, [*command, "--smart-upscale-min-dim", "-1"])
+            assert result.exit_code == 2
+            assert "Invalid value" in result.output

@@ -11,7 +11,7 @@ from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
 from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES, parse_concurrency_option
 from kira.resources import GovernorConfig
 from kira.converter import KINDLE_PROFILES, PROFILE_ALIASES, KindleConverter
-from kira.upscaler import MODEL_URLS, MangaUpscaler
+from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MODEL_URLS, MangaUpscaler
 from kira.utils import is_colab, resolve_google_drive_path
 
 PROFILE_CHOICES = list(KINDLE_PROFILES.keys()) + list(PROFILE_ALIASES.keys())
@@ -67,6 +67,9 @@ def cli():
 @click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Show verbose output (including Real-ESRGAN tile logs).")
+@click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
+              default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
+              help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
 def process(
     input_path: str,
     output_dir: str,
@@ -98,6 +101,7 @@ def process(
     vram_high_watermark: float,
     vram_low_watermark: float,
     workers: int,
+    smart_upscale_min_dim: int,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -158,6 +162,7 @@ def process(
             keep_upscaled_cbz=keep_cbz,
             verbose=verbose,
             workers=workers,
+            smart_upscale_min_dim=smart_upscale_min_dim,
             parallel_volumes=parsed_parallel_volumes,
             gpu_concurrency=parsed_gpu_concurrency,
             adaptive_vram=adaptive_vram,
@@ -377,6 +382,9 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--adaptive-vram/--no-adaptive-vram", default=True, show_default=True, help="Enable adaptive VRAM/RAM/disk governor on Colab.")
 @click.option("--vram-high-watermark", default=80.0, show_default=True, type=float, help="VRAM usage percentage threshold to throttle GPU concurrency.")
 @click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
+@click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
+              default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
+              help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -393,6 +401,7 @@ def colab_run(
     canvas_right: float,
     tile: int,
     workers: int,
+    smart_upscale_min_dim: int,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -447,6 +456,7 @@ def colab_run(
         output_format=output_format,
         tile=tile,
         workers=workers,
+        smart_upscale_min_dim=smart_upscale_min_dim,
         cropping=cropping,
         preserve_margin=preserve_margin,
         canvas_enabled=canvas_enabled,

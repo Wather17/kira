@@ -25,7 +25,7 @@ from kira.resources import (
     GpuProfile,
     detect_gpu_profile,
 )
-from kira.upscaler import MangaUpscaler
+from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MangaUpscaler
 from kira.utils import (
     SUPPORTED_ARCHIVE_EXTS,
     get_image_files,
@@ -162,6 +162,7 @@ class MangaPipeline:
         adaptive_vram: bool = True,
         vram_high_watermark: float = 80.0,
         vram_low_watermark: float = 60.0,
+        smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -217,6 +218,7 @@ class MangaPipeline:
             verbose=verbose,
             workers=workers,
             governor=self.resource_governor,
+            smart_upscale_min_dim=smart_upscale_min_dim,
         )
         self._upscaler_pool = _UpscalerPool(
             upscaler_getter=lambda: self.upscaler,
@@ -371,8 +373,10 @@ class MangaPipeline:
             with governor.slot():
                 with self._upscaler_pool.acquire(governor=governor) as worker_upscaler:
                     worker_upscaler.upscale_batch(raw_images, upscaled_dir)
+                    skipped_ai_pages = worker_upscaler.last_batch_stats["smart_skipped_pages"]
         else:
             self.upscaler.upscale_batch(raw_images, upscaled_dir)
+            skipped_ai_pages = self.upscaler.last_batch_stats["smart_skipped_pages"]
 
         # 3. CPU/Disk stage: ComicInfo preservation, optional upscaled CBZ, KCC/Canvas conversion
         comic_info = extracted_path / "ComicInfo.xml"
@@ -413,6 +417,7 @@ class MangaPipeline:
             'input': str(input_path),
             'output': str(kindle_output_file),
             'pages': page_count,
+            'skipped_ai_pages': skipped_ai_pages,
             'time_seconds': round(elapsed, 2),
             'size_mb': round(file_size_mb, 2),
             'status': 'fallback' if used_fallback else 'ok'
@@ -471,6 +476,8 @@ class MangaPipeline:
                 ),
             },
         }
+        if self.upscaler.smart_upscale_min_dim:
+            config["upscaler"]["smart_upscale_min_dim"] = self.upscaler.smart_upscale_min_dim
         return config
 
     def _resolved_volume_mapping(self) -> Optional[Union[Path, Dict[int, List[int]]]]:

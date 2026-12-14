@@ -11,6 +11,7 @@ from rich.console import Console
 from kira.canvas import DEFAULT_CANVAS
 from kira.pipeline import parse_concurrency_option
 from kira.resources import GovernorConfig
+from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, normalize_smart_upscale_min_dim
 
 console = Console()
 
@@ -51,8 +52,10 @@ def _build_remote_script_code(
     adaptive_vram: bool = True,
     vram_high_watermark: float = 80.0,
     vram_low_watermark: float = 60.0,
+    smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
+    smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
     parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
     parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
     GovernorConfig(
@@ -104,6 +107,7 @@ profile = {json.dumps(profile)}
 output_format = {json.dumps(output_format)}
 tile = {json.dumps(tile)}
 workers = {json.dumps(workers)}
+smart_upscale_min_dim = {smart_upscale_min_dim}
 cropping = {json.dumps(cropping)}
 preserve_margin = {json.dumps(preserve_margin)}
 canvas_enabled = {canvas_enabled!r}
@@ -138,6 +142,7 @@ try:
         '-f', output_format,
         '--tile', str(tile),
         '--workers', str(workers),
+        '--smart-upscale-min-dim', str(smart_upscale_min_dim),
         '--cropping', str(cropping),
         '--preserve-margin', str(preserve_margin),
         '--auto-merge-mode', str(auto_merge_mode),
@@ -206,11 +211,13 @@ def run_pipeline_on_colab(
     adaptive_vram: bool = True,
     vram_high_watermark: float = 80.0,
     vram_low_watermark: float = 60.0,
+    smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
     and release the GPU compute upon completion.
     """
+    smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
     parsed_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
     parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
     GovernorConfig(
@@ -251,6 +258,7 @@ def run_pipeline_on_colab(
             output_format=output_format,
             tile=tile,
             workers=workers,
+            smart_upscale_min_dim=smart_upscale_min_dim,
             cropping=cropping,
             preserve_margin=preserve_margin,
             canvas_enabled=canvas_enabled,

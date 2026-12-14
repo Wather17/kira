@@ -61,6 +61,7 @@ kira process [OPÇÕES]
 | `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco para reduzir a concorrência sob pressão e retomar após cooldown. |
 | `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada que dispara redução de slots concorrentes (`0 < low < high < 100`). |
 | `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
+| `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
 | `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale das páginas. |
 | `-v, --verbose` | `FLAG` | `False` | Exibe logs adicionais, incluindo mensagens dos blocos do Real-ESRGAN. |
 
@@ -101,6 +102,8 @@ fundo detectado por página e margens independentes. O canvas exige o KCC.
 
 ---
 
+O Smart Upscale usa o maior lado da página. Em páginas duplas em paisagem (largura maior que 1,2 vez a altura), usa a altura. Páginas puladas ainda passam pelo limite de dimensões e pela conversão para cinza, se ativa. Para retomar uma execução criada antes do Smart Upscale, use `--smart-upscale-min-dim 0` para manter a configuração daquele lote.
+
 ## 2. `kira colab-run`
 Aloca uma máquina virtual com GPU NVIDIA no Google Colab remotamente, monta o Google Drive, executa o pipeline e desliga a VM automaticamente ao terminar.
 
@@ -127,6 +130,7 @@ kira colab-run [OPÇÕES]
 | `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
 | `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
 | `--tile` | `INT` | `600` | Tamanho inicial do bloco do Real-ESRGAN na GPU remota. |
+| `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
 | `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale remoto. |
 | `--session-name` | `TEXT` | `kira-remote` | Nome da sessão no Colab CLI. |
 | `--auto-stop / --no-stop` | `FLAG` | `True` | Encerra a sessão ao final da execução. Use `--no-stop` para mantê-la aberta. |

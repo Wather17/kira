@@ -131,3 +131,9 @@ def test_bootstrap_repairs_colab_ipython_before_strict_dependency_check():
 
     assert source.index(kcc_install) < source.index(jedi_install) < source.index(pip_check)
     assert '"Validar dependências Python"' in source
+
+
+def test_notebook_exposes_smart_upscale_threshold():
+    source = _config_cells()[0]
+    assert 'Smart_Upscale_Min_Dim = 2000 #@param {type:"integer"}' in source
+    assert "smart_upscale_min_dim=Smart_Upscale_Min_Dim" in source
