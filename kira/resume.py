@@ -18,6 +18,8 @@ from typing import Callable, Dict, Iterator, Optional
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
+from kira.report import REPORT_FILENAME
+
 
 MANIFEST_VERSION = 1
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -61,7 +63,8 @@ def input_fingerprint(path: Path, extra: Optional[Path] = None) -> dict:
         entries = [
             (p.relative_to(path).as_posix(), p)
             for p in sorted(path.rglob("*"), key=lambda item: item.as_posix())
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(path).parts)
+            if p.is_file() and p.name != REPORT_FILENAME
+            and not any(part.startswith(".") for part in p.relative_to(path).parts)
         ]
     if extra is not None:
         extra = Path(extra).resolve()

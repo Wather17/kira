@@ -59,6 +59,7 @@ def _build_remote_script_code(
     strict_chapters: bool = False,
     size_guard_mode: str = "auto",
     max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
+    write_report: bool = True,
 ) -> str:
     """Build the remote Python script that runs the Kira pipeline via argv (no shell)."""
     SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
@@ -120,6 +121,7 @@ dry_run = {bool(dry_run)!r}
 strict_chapters = {bool(strict_chapters)!r}
 size_guard_mode = {size_guard_mode!r}
 max_epub_mb = {float(max_epub_mb)!r}
+write_report = {bool(write_report)!r}
 cropping = {json.dumps(cropping)}
 preserve_margin = {json.dumps(preserve_margin)}
 canvas_enabled = {canvas_enabled!r}
@@ -157,6 +159,7 @@ try:
         '--smart-upscale-min-dim', str(smart_upscale_min_dim),
         '--size-guard-mode', size_guard_mode,
         '--max-epub-mb', str(max_epub_mb),
+        '--report' if write_report else '--no-report',
         '--cropping', str(cropping),
         '--preserve-margin', str(preserve_margin),
         '--auto-merge-mode', str(auto_merge_mode),
@@ -237,6 +240,7 @@ def run_pipeline_on_colab(
     strict_chapters: bool = False,
     size_guard_mode: str = "auto",
     max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
+    write_report: bool = True,
 ) -> bool:
     """
     Provision a remote Google Colab GPU instance, execute the Kira pipeline,
@@ -290,6 +294,7 @@ def run_pipeline_on_colab(
             strict_chapters=strict_chapters,
             size_guard_mode=size_guard_mode,
             max_epub_mb=max_epub_mb,
+            write_report=write_report,
             cropping=cropping,
             preserve_margin=preserve_margin,
             canvas_enabled=canvas_enabled,

@@ -354,3 +354,19 @@ def test_cli_passes_and_validates_epub_size_limit(tmp_path):
             result = CliRunner().invoke(cli, [*command, "--max-epub-mb", "nan"])
             assert result.exit_code == 1
             assert "finite number" in result.output
+
+
+@pytest.mark.parametrize("flags,expected", [([], True), (["--no-report"], False)])
+def test_cli_forwards_batch_report_option(tmp_path, flags, expected):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    with patch("kira.cli.MangaPipeline") as pipeline, patch("kira.cli._print_summary"):
+        pipeline.return_value.last_failures = []
+        result = CliRunner().invoke(cli, ["process", "-i", str(source), "-o", str(tmp_path / "out"), *flags])
+    assert result.exit_code == 0, result.output
+    assert pipeline.call_args.kwargs["write_report"] is expected
+
+    with patch("kira.colab_runner.run_pipeline_on_colab", return_value=True) as run:
+        result = CliRunner().invoke(cli, ["colab-run", "-i", "Manga", "-o", "Out", *flags])
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["write_report"] is expected

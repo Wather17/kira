@@ -80,6 +80,8 @@ def cli():
               help="Policy for EPUB files over the upload budget.")
 @click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
               help="EPUB size budget in decimal MB. Use 0 or less to disable.")
+@click.option("--report/--no-report", "write_report", default=True, show_default=True,
+              help="Write batch_report.md after processing a batch directory.")
 def process(
     input_path: str,
     output_dir: str,
@@ -117,6 +119,7 @@ def process(
     dry_run: bool,
     size_guard_mode: str,
     max_epub_mb: float,
+    write_report: bool,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -175,6 +178,7 @@ def process(
             strict_chapters=strict_chapters,
             size_guard_mode=size_guard_mode,
             max_epub_mb=max_epub_mb,
+            write_report=write_report,
             volume_mapping=volume_mapping,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
@@ -237,6 +241,9 @@ def process(
             except (OSError, RuntimeError) as exc:
                 raise click.ClickException(str(exc)) from exc
             _print_summary(results)
+            report = getattr(pipeline, "last_report_path", None)
+            if isinstance(report, Path):
+                console.print(f"Batch report: {report}", markup=False)
             failures = getattr(pipeline, "last_failures", [])
             if failures:
                 details = "; ".join(
@@ -424,6 +431,8 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
               help="Policy for EPUB files over the upload budget.")
 @click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
               help="EPUB size budget in decimal MB. Use 0 or less to disable.")
+@click.option("--report/--no-report", "write_report", default=True, show_default=True,
+              help="Write batch_report.md after processing a batch directory.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -446,6 +455,7 @@ def colab_run(
     dry_run: bool,
     size_guard_mode: str,
     max_epub_mb: float,
+    write_report: bool,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -517,6 +527,7 @@ def colab_run(
         dry_run=dry_run,
         size_guard_mode=size_guard_mode,
         max_epub_mb=max_epub_mb,
+        write_report=write_report,
         volume_mapping=volume_mapping,
         chapters_per_volume=chapters_per_volume,
         allow_estimated_fallback=allow_estimated_fallback,

@@ -160,3 +160,10 @@ def test_notebook_exposes_epub_size_guard():
     assert 'Max_EPUB_MB = 195 #@param {type:"number"}' in source
     assert "size_guard_mode=Size_Guard_Mode" in source
     assert "max_epub_mb=Max_EPUB_MB" in source
+
+
+def test_notebook_writes_batch_report_and_displays_path():
+    source = _config_cells()[0]
+    assert 'Write_Batch_Report = True #@param {type:"boolean"}' in source
+    assert "write_report=Write_Batch_Report" in source
+    assert "if pipeline.last_report_path:" in source
