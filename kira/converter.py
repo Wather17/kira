@@ -1,4 +1,5 @@
 from dataclasses import replace
+import os
 import shutil
 import subprocess
 import sys
@@ -90,7 +91,6 @@ class KindleConverter:
 
     def _find_kcc_binary(self) -> Optional[str]:
         """Find path to kcc-c2e or kindlecomicconverter CLI executable."""
-        import os, sys
         kcc_path = shutil.which('kcc-c2e') or shutil.which('kcc') or shutil.which('kindlecomicconverter')
         if kcc_path:
             return kcc_path
@@ -101,19 +101,6 @@ class KindleConverter:
             candidate = os.path.join(bin_dir, name)
             if os.path.exists(candidate) and os.access(candidate, os.X_OK):
                 return candidate
-
-        # Check if runnable via python module
-        try:
-            res = subprocess.run(
-                [sys.executable, '-m', 'kindlecomicconverter.kcc-c2e', '--help'],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            if res.returncode == 0:
-                return f"{sys.executable} -m kindlecomicconverter.kcc-c2e"
-        except Exception:
-            pass
 
         return None
 
@@ -157,7 +144,6 @@ class KindleConverter:
 
         if self.output_format == 'CBZ':
             print(f"[Kira] Packaging CBZ archive for '{book_title}'...")
-            self.last_fallback = True
             return self._fallback_cbz_convert(input_path, output_dir, book_title)
 
         if self.kcc_bin:
@@ -175,11 +161,7 @@ class KindleConverter:
             for path in output_dir.iterdir()
             if path.is_file()
         }
-        cmd = []
-        if ' ' in self.kcc_bin:
-            cmd = self.kcc_bin.split(' ')
-        else:
-            cmd = [self.kcc_bin]
+        cmd = [self.kcc_bin]
 
         # KCC CLI Flags
         kcc_format = self.output_format.upper()
@@ -247,9 +229,10 @@ class KindleConverter:
 
         # Fallback check
         matches = [
-            f for f in output_dir.glob(f"{title}*")
+            f for f in sorted(output_dir.iterdir())
             if f.is_file()
-            and f.suffix.lower() in supported_exts
+            and f.name.startswith(title)
+            and f.name.lower().endswith(tuple(supported_exts))
             and self._was_created_or_updated(f, before)
         ]
         if matches:

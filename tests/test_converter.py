@@ -10,7 +10,7 @@ def _seed_input_directory(path: Path) -> None:
     Image.new('RGB', (10, 10), color='white').save(path / "0001.jpg")
 
 
-def test_kindle_converter_fallback():
+def test_kindle_converter_requested_cbz_is_not_fallback():
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         manga_dir = tmp_path / "upscaled_manga"
@@ -25,6 +25,7 @@ def test_kindle_converter_fallback():
 
         assert res_file.exists()
         assert res_file.suffix.lower() == ".cbz"
+        assert converter.last_fallback is False
 
 
 def test_kindle_converter_defaults_and_legacy_mapping():
@@ -295,11 +296,13 @@ def test_converter_fallback_sets_last_fallback_flag():
         img = Image.new('RGB', (100, 100), color='white')
         img.save(manga_dir / "0001.jpg")
 
-        converter = KindleConverter(profile='KPW5', output_format='CBZ')
+        converter = KindleConverter(profile='KPW5', output_format='EPUB')
+        converter.kcc_bin = None
         out_dir = tmp_path / "kindle_out"
         res_file = converter.convert(manga_dir, out_dir, title="TestManga")
 
         assert res_file.exists()
+        assert res_file.suffix == ".cbz"
         assert converter.last_fallback is True
 
 
@@ -367,3 +370,44 @@ def test_converter_does_not_return_stale_output_when_kcc_creates_nothing(monkeyp
         assert result.exists()
         assert converter.last_fallback is True
         assert stale.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("suffix", ["_kcc.epub", "_kcc.KEPUB.EPUB"])
+def test_converter_finds_literal_title_and_preserves_binary_path(tmp_path, monkeypatch, suffix):
+    import os
+    import subprocess
+
+    manga_dir = tmp_path / "input"
+    manga_dir.mkdir()
+    _seed_input_directory(manga_dir)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    title = "[Scan] Berserk [01]" if os.name == "nt" else "[Scan] Berserk [01]*?"
+    expected = out_dir / f"{title}{suffix}"
+    stale = out_dir / f"{title}.epub"
+    stale.write_bytes(b"old")
+    kcc_bin = str(tmp_path / "install location" / "kcc-c2e")
+    converter = KindleConverter()
+    converter.kcc_bin = kcc_bin
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[0] == kcc_bin
+        assert cmd[cmd.index("-t") + 1] == title
+        expected.write_bytes(b"new")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("kira.converter.subprocess.run", fake_run)
+    assert converter.convert(manga_dir, out_dir, title) == expected
+    assert stale.read_bytes() == b"old"
+    assert converter.last_fallback is False
+
+
+def test_converter_when_no_binary_is_installed_does_not_try_module(monkeypatch):
+    monkeypatch.setattr("kira.converter.shutil.which", lambda name: None)
+    monkeypatch.setattr("kira.converter.os.access", lambda *args: False)
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("no subprocess should run while looking for the KCC executable")
+
+    monkeypatch.setattr("kira.converter.subprocess.run", unexpected_run)
+    assert KindleConverter().kcc_bin is None
