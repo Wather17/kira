@@ -1,9 +1,13 @@
 from threading import Barrier, Lock
 from time import sleep
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from PIL import Image
 
+from kira.resources import AdaptiveResourceGovernor, GovernorConfig
 from kira.upscaler import MangaUpscaler
 from kira.utils import get_image_files
 
@@ -135,3 +139,216 @@ def test_upscale_reports_failed_image_write(tmp_path, monkeypatch, suffix):
     with pytest.raises(OSError) as error:
         upscaler.upscale_image(page, output)
     assert str(output) in str(error.value)
+
+
+def test_upscale_image_recovers_from_cuda_oom_by_halving_tile(tmp_path, monkeypatch):
+    from kira import upscaler as module
+
+    empty_cache = MagicMock()
+    fake_torch = SimpleNamespace(
+        device=lambda name: name,
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            empty_cache=empty_cache,
+            OutOfMemoryError=type("OutOfMemoryError", (RuntimeError,), {}),
+        ),
+    )
+    monkeypatch.setattr(module, "torch", fake_torch)
+
+    governor = AdaptiveResourceGovernor(
+        config=GovernorConfig(max_concurrency=3, cooldown_seconds=10.0)
+    )
+    page = tmp_path / "page.png"
+    Image.new("RGB", (4, 4), "black").save(page)
+    out = tmp_path / "out.png"
+
+    seen_tiles = []
+
+    class OomThenSuccessModel:
+        def __init__(self, tile):
+            self.tile = tile
+
+        def enhance(self, image, outscale):
+            seen_tiles.append(self.tile)
+            if len(seen_tiles) == 1:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 512.00 MiB")
+            # Return distinct solid green array to verify neural path (not Lanczos black)
+            h, w = image.shape[:2]
+            neural = np.zeros((h * outscale, w * outscale, 3), dtype=np.uint8)
+            neural[:, :, 1] = 255
+            return neural, None
+
+    upscaler = MangaUpscaler(
+        weights_dir=tmp_path / "weights",
+        scale=2,
+        tile=400,
+        verbose=True,
+        governor=governor,
+    )
+    upscaler.upscaler = OomThenSuccessModel(tile=400)
+
+    result = upscaler.upscale_image(page, out)
+
+    assert seen_tiles == [400, 200]
+    assert upscaler.tile == 400
+    assert upscaler.upscaler.tile == 400
+    assert governor.current_limit == 1
+    assert governor.oom_count == 1
+    assert empty_cache.call_count >= 1
+    with Image.open(result) as img:
+        assert img.size == (8, 8)
+        assert img.getpixel((0, 0)) == (0, 255, 0)
+
+
+def test_upscale_image_oom_recovery_respects_min_tile_and_second_retry(tmp_path, monkeypatch):
+    from kira import upscaler as module
+
+    FakeOom = type("OutOfMemoryError", (Exception,), {})
+    fake_torch = SimpleNamespace(
+        device=lambda name: name,
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            empty_cache=MagicMock(),
+            OutOfMemoryError=FakeOom,
+        ),
+    )
+    monkeypatch.setattr(module, "torch", fake_torch)
+
+    page = tmp_path / "page.png"
+    Image.new("RGB", (4, 4), "black").save(page)
+    out = tmp_path / "out.png"
+
+    seen_tiles = []
+
+    class TwoOomsThenSuccessModel:
+        def __init__(self, tile):
+            self.tile = tile
+
+        def enhance(self, image, outscale):
+            seen_tiles.append(self.tile)
+            if len(seen_tiles) <= 2:
+                raise FakeOom("allocator failed")
+            h, w = image.shape[:2]
+            neural = np.full((h * outscale, w * outscale, 3), 200, dtype=np.uint8)
+            return neural, None
+
+    upscaler = MangaUpscaler(weights_dir=tmp_path / "weights", scale=2, tile=300, verbose=True)
+    upscaler.upscaler = TwoOomsThenSuccessModel(tile=300)
+
+    result = upscaler.upscale_image(page, out)
+
+    assert seen_tiles == [300, 150, 128]
+    assert upscaler.tile == 300
+    assert upscaler.upscaler.tile == 300
+    with Image.open(result) as img:
+        assert img.getpixel((0, 0)) == (200, 200, 200)
+
+
+def test_upscale_image_falls_back_to_lanczos_after_exhausting_oom_retries(tmp_path):
+    governor = AdaptiveResourceGovernor(config=GovernorConfig(max_concurrency=2))
+    page = tmp_path / "page.png"
+    Image.new("RGB", (4, 4), "red").save(page)
+    out = tmp_path / "out.png"
+
+    seen_tiles = []
+
+    class AlwaysOomModel:
+        def __init__(self, tile):
+            self.tile = tile
+
+        def enhance(self, image, outscale):
+            seen_tiles.append(self.tile)
+            raise RuntimeError("CUDA out of memory")
+
+    upscaler = MangaUpscaler(
+        weights_dir=tmp_path / "weights",
+        scale=2,
+        tile=400,
+        verbose=True,
+        governor=governor,
+    )
+    upscaler.upscaler = AlwaysOomModel(tile=400)
+
+    result = upscaler.upscale_image(page, out)
+
+    assert seen_tiles == [400, 200, 128]
+    assert upscaler.tile == 400
+    assert upscaler.upscaler.tile == 400
+    assert governor.oom_count == 3
+    with Image.open(result) as img:
+        assert img.size == (8, 8)
+        assert img.getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_upscale_image_non_oom_error_does_not_retry_or_report_oom(tmp_path):
+    governor = AdaptiveResourceGovernor(config=GovernorConfig(max_concurrency=2))
+    page = tmp_path / "page.png"
+    Image.new("RGB", (4, 4), "blue").save(page)
+    out = tmp_path / "out.png"
+
+    calls = []
+
+    class BrokenModel:
+        tile = 400
+
+        def enhance(self, image, outscale):
+            calls.append(self.tile)
+            raise RuntimeError("unexpected tensor shape")
+
+    upscaler = MangaUpscaler(
+        weights_dir=tmp_path / "weights",
+        scale=1,
+        tile=400,
+        verbose=True,
+        governor=governor,
+    )
+    upscaler.upscaler = BrokenModel()
+
+    result = upscaler.upscale_image(page, out)
+
+    assert calls == [400]
+    assert governor.oom_count == 0
+    assert governor.current_limit == 2
+    with Image.open(result) as img:
+        assert img.getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_create_isolated_upscaler_shares_weights_and_governor_with_independent_state(tmp_path):
+    governor = AdaptiveResourceGovernor(config=GovernorConfig(max_concurrency=2))
+    base = MangaUpscaler(
+        model_name="RealESRGAN_x4plus_anime_6B",
+        scale=4,
+        tile=600,
+        tile_pad=12,
+        pre_pad=2,
+        half=False,
+        device="cpu",
+        grayscale=True,
+        max_dimension=2000,
+        weights_dir=tmp_path / "weights",
+        verbose=True,
+        workers=2,
+        governor=governor,
+    )
+    base.upscaler = object()
+
+    isolated = base.create_isolated_upscaler()
+
+    assert isolated is not base
+    assert isolated.upscaler is None
+    assert isolated._enhance_lock is not base._enhance_lock
+    assert isolated.weights_dir == base.weights_dir
+    assert isolated.weights_path == base.weights_path
+    assert isolated.governor is governor
+    assert isolated.model_name == base.model_name
+    assert isolated.tile == 600
+    assert isolated.tile_pad == 12
+    assert isolated.pre_pad == 2
+    assert isolated.grayscale is True
+    assert isolated.max_dimension == 2000
+
+    other_governor = AdaptiveResourceGovernor(config=GovernorConfig(max_concurrency=3))
+    override = base.create_isolated_upscaler(governor=other_governor, tile=800)
+    assert override.governor is other_governor
+    assert override.tile == 800
+    assert override.weights_path == base.weights_path

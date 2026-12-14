@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
+from kira.resources import AdaptiveResourceGovernor
 from kira.utils import natural_sort_filenames, suppress_stdout_stderr
 
 try:
@@ -45,6 +46,40 @@ MODEL_URLS = {
 }
 
 
+_WEIGHTS_DOWNLOAD_LOCK = threading.Lock()
+MIN_OOM_TILE = 128
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if exc indicates a CUDA out-of-memory failure."""
+    if torch is not None:
+        cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+        if isinstance(cuda_oom_cls, type) and issubclass(cuda_oom_cls, BaseException):
+            if isinstance(exc, cuda_oom_cls):
+                return True
+    if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+        return True
+    return False
+
+
+def _clear_cuda_cache() -> None:
+    """Release cached CUDA memory when PyTorch CUDA is available."""
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _next_oom_tile(current_tile: int) -> int:
+    """Halve the current tile size for OOM recovery, bounded below by MIN_OOM_TILE."""
+    if current_tile <= 0:
+        return 256
+    return max(MIN_OOM_TILE, current_tile // 2)
+
+
 class MangaUpscaler:
     """Real-ESRGAN upscaler engine optimized for Manga line-art and e-ink displays."""
 
@@ -62,6 +97,7 @@ class MangaUpscaler:
         weights_dir: Optional[Union[str, Path]] = None,
         verbose: bool = False,
         workers: int = 2,
+        governor: Optional[AdaptiveResourceGovernor] = None,
     ):
         if model_name not in MODEL_URLS:
             default_model = "RealESRGAN_x4plus_anime_6B"
@@ -101,37 +137,67 @@ class MangaUpscaler:
         self.weights_path = self.weights_dir / f"{self.model_name}.pth"
 
         self.upscaler = None
+        self.governor = governor
         self._enhance_lock = threading.Lock()
+
+    def create_isolated_upscaler(
+        self,
+        governor: Optional[AdaptiveResourceGovernor] = None,
+        tile: Optional[int] = None,
+    ) -> "MangaUpscaler":
+        """Create an independent MangaUpscaler instance sharing weights and governor."""
+        shared_governor = governor if governor is not None else self.governor
+        clone = MangaUpscaler(
+            model_name=self.model_name,
+            scale=self.scale,
+            tile=self.tile if tile is None else tile,
+            tile_pad=self.tile_pad,
+            pre_pad=self.pre_pad,
+            half=self.half,
+            device=self.device_str,
+            grayscale=self.grayscale,
+            max_dimension=self.max_dimension,
+            weights_dir=self.weights_dir,
+            verbose=self.verbose,
+            workers=self.workers,
+            governor=shared_governor,
+        )
+        clone.weights_path = self.weights_path
+        return clone
 
     def download_weights_if_needed(self) -> Path:
         """Download Real-ESRGAN model weights if not present locally."""
         if self.weights_path.exists():
             return self.weights_path
 
-        self.weights_dir.mkdir(parents=True, exist_ok=True)
-        url = MODEL_URLS[self.model_name]['url']
-        print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
+        with _WEIGHTS_DOWNLOAD_LOCK:
+            if self.weights_path.exists():
+                return self.weights_path
 
-        def _progress(count, block_size, total_size):
-            if total_size > 0:
-                percent = min(100, count * block_size * 100 // total_size)
-                sys.stdout.write(f"\rDownloading weights: {percent}%")
-                sys.stdout.flush()
+            self.weights_dir.mkdir(parents=True, exist_ok=True)
+            url = MODEL_URLS[self.model_name]['url']
+            print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
 
-        with tempfile.NamedTemporaryFile(
-            dir=self.weights_dir, prefix=f".{self.model_name}.", suffix=".tmp", delete=False
-        ) as temporary:
-            partial = Path(temporary.name)
-        try:
-            urllib.request.urlretrieve(url, partial, _progress)
-            if partial.stat().st_size == 0:
-                raise OSError(f"Download returned empty weights for {self.model_name}")
-            os.replace(partial, self.weights_path)
-        finally:
-            partial.unlink(missing_ok=True)
+            def _progress(count, block_size, total_size):
+                if total_size > 0:
+                    percent = min(100, count * block_size * 100 // total_size)
+                    sys.stdout.write(f"\rDownloading weights: {percent}%")
+                    sys.stdout.flush()
 
-        print("\n[Kira] Weights download complete!")
-        return self.weights_path
+            with tempfile.NamedTemporaryFile(
+                dir=self.weights_dir, prefix=f".{self.model_name}.", suffix=".tmp", delete=False
+            ) as temporary:
+                partial = Path(temporary.name)
+            try:
+                urllib.request.urlretrieve(url, partial, _progress)
+                if partial.stat().st_size == 0:
+                    raise OSError(f"Download returned empty weights for {self.model_name}")
+                os.replace(partial, self.weights_path)
+            finally:
+                partial.unlink(missing_ok=True)
+
+            print("\n[Kira] Weights download complete!")
+            return self.weights_path
 
     def _load_model(self):
         """Initialize Real-ESRGAN model architecture."""
@@ -180,6 +246,55 @@ class MangaUpscaler:
         """Fallback loader directly using torch for inference if basicsr dependencies fail."""
         self.upscaler = "FALLBACK"
 
+    def _enhance_with_oom_recovery(self, img: np.ndarray, page_name: str) -> np.ndarray:
+        """Execute Real-ESRGAN enhance serialized by instance lock with CUDA OOM retry."""
+        max_oom_retries = 2
+        with self._enhance_lock:
+            has_model_tile = hasattr(self.upscaler, "tile")
+            original_self_tile = self.tile
+            original_model_tile = getattr(self.upscaler, "tile", self.tile)
+            current_tile = original_model_tile if has_model_tile else original_self_tile
+            try:
+                for attempt in range(max_oom_retries + 1):
+                    try:
+                        with suppress_stdout_stderr(enabled=not self.verbose):
+                            output, _ = self.upscaler.enhance(img, outscale=self.scale)
+                        return output
+                    except Exception as ex:
+                        if not _is_cuda_oom(ex):
+                            print(
+                                f"[Kira Warning] Real-ESRGAN enhance failed for {page_name}: {ex}. Using Lanczos."
+                            )
+                            break
+
+                        if self.governor is not None:
+                            self.governor.report_oom()
+                        _clear_cuda_cache()
+
+                        if attempt >= max_oom_retries:
+                            print(
+                                f"[Kira Warning] Real-ESRGAN CUDA OOM persisted for {page_name} "
+                                f"after {max_oom_retries} tile reductions ({ex}). Using Lanczos."
+                            )
+                            break
+
+                        next_tile = _next_oom_tile(current_tile)
+                        print(
+                            f"[Kira Warning] CUDA OOM on {page_name} (tile={current_tile}); "
+                            f"retrying with tile={next_tile} (attempt {attempt + 1}/{max_oom_retries})."
+                        )
+                        current_tile = next_tile
+                        self.tile = next_tile
+                        if has_model_tile:
+                            self.upscaler.tile = next_tile
+            finally:
+                self.tile = original_self_tile
+                if has_model_tile:
+                    self.upscaler.tile = original_model_tile
+
+        h, w = img.shape[:2]
+        return cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+
     def upscale_image(self, input_path: Union[str, Path], output_path: Union[str, Path]) -> Path:
         """Upscale a single image file and write to output_path."""
         input_path = Path(input_path)
@@ -201,13 +316,7 @@ class MangaUpscaler:
             h, w = img.shape[:2]
             output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
         else:
-            try:
-                with self._enhance_lock, suppress_stdout_stderr(enabled=not self.verbose):
-                    output, _ = self.upscaler.enhance(img, outscale=self.scale)
-            except Exception as ex:
-                print(f"[Kira Warning] Real-ESRGAN enhance failed for {input_path.name}: {ex}. Using Lanczos.")
-                h, w = img.shape[:2]
-                output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+            output = self._enhance_with_oom_recovery(img, input_path.name)
 
         # Convert to grayscale if requested (ideal for Kindle e-ink screens)
         if self.grayscale:
