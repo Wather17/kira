@@ -54,6 +54,8 @@ kira process [OPÇÕES]
 | `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
+| `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
 | `--parallel-volumes` | `auto \| INT >= 1` | `1` | Número de volumes processados em paralelo (`auto` resolve conforme o perfil da GPU detectada). |
@@ -105,6 +107,14 @@ fundo detectado por página e margens independentes. O canvas exige o KCC.
 
 O Smart Upscale usa o maior lado da página. Em páginas duplas em paisagem (largura maior que 1,2 vez a altura), usa a altura. Páginas puladas ainda passam pelo limite de dimensões e pela conversão para cinza, se ativa. Para retomar uma execução criada antes do Smart Upscale, use `--smart-upscale-min-dim 0` para manter a configuração daquele lote.
 
+Para consultar o plano e verificar quais volumes concluídos seriam pulados, execute:
+
+```bash
+kira process -i "./capitulos" -o "./saida_kindle" --resume --dry-run
+```
+
+A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída do lote vem da execução normal. No modo oficial, a auditoria sinaliza lacunas dentro da faixa local em volumes com capítulos presentes, além de arquivos sem associação. Ative `--strict-chapters` para tratar esses avisos como erro.
+
 ## 2. `kira colab-run`
 Aloca uma máquina virtual com GPU NVIDIA no Google Colab remotamente, monta o Google Drive, executa o pipeline e desliga a VM automaticamente ao terminar.
 
@@ -140,6 +150,8 @@ kira colab-run [OPÇÕES]
 | `--volume-mapping` | `TEXT` | `None` | Caminho no Google Drive para JSON/YAML customizado de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume em `chunks` (ou fallback em `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
+| `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
 | `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
 | `--parallel-volumes` | `auto \| INT >= 1` | `auto` | Volumes em paralelo na VM Colab (`auto` resolve conforme T4/L4/A100). |
@@ -181,6 +193,7 @@ kira merge-volumes [OPÇÕES]
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta para salvar os volumes oficiais gerados. |
 | `-t, --title` | `TEXT` | `None` | *(Opcional)* Título da obra. Se omitido, o Kira detecta automaticamente! |
 | `-m, --mapping` | `TEXT` | `None` | *(Opcional)* Caminho para arquivo YAML/JSON com divisão customizada. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--mode` | `official \| chunks` | `official` | Modo de agrupamento: divisão oficial (custom -> catálogo local -> online) ou blocos fixos (`chunks`). |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado por `chapters / volumes` dos metadados quando a divisão oficial falhar. |

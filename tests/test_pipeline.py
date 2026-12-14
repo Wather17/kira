@@ -780,7 +780,7 @@ def test_process_directory_cleans_merged_volume_workdir(tmp_path, monkeypatch, f
         staged.touch()
         if failure_stage == "group":
             raise RuntimeError("grouping failed")
-        return [staged], {}, []
+        return [staged], {}, [], None
 
     def process(item, output_dir):
         assert item.exists()
@@ -856,3 +856,51 @@ def test_pipeline_applies_auto_levels_and_versions_resume_configuration(tmp_path
         with archive.open(pages[0]) as page, Image.open(page) as image:
             assert image.convert("L").getextrema() == (0, 255)
     assert pipeline._resume_config_snapshot()["upscaler"]["auto_levels"] is True
+
+
+def test_plan_batch_audits_chapters_and_validates_resume_without_writes(tmp_path, monkeypatch):
+    from kira.providers import OnlineMangaProvider
+
+    sources = tmp_path / "inputs"
+    sources.mkdir()
+    for chapter in (1, 2, 4, 99):
+        archive = _make_cbz(tmp_path, f"Story_Chapter_{chapter:02d}", 1)
+        archive.rename(sources / archive.name)
+    output = tmp_path / "output"
+    mapping = {1: [1, 2, 3, 4], 2: [5, 6]}
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ", scale=1, volume_mapping=mapping)
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", lambda title: {})
+
+    with patch.object(pipeline.upscaler, "upscale_batch") as upscale, patch.object(pipeline.converter, "convert") as convert:
+        plan = pipeline.plan_batch(sources, output, resume=True)
+        upscale.assert_not_called()
+        convert.assert_not_called()
+    assert not output.exists()
+    assert plan["items"][0]["action"] == "process"
+    assert plan["items"][0]["mapping_source"] == "custom"
+    assert plan["audits"][0]["missing_by_volume"] == {1: [3]}
+    assert plan["audits"][0]["orphan_files"] == ["Story_Chapter_99.cbz"]
+    results = pipeline.process_directory(sources, output, resume=True)
+    assert len(results) == 1
+    assert pipeline.last_merge_warnings == plan["warnings"]
+    manifest = output / ".kira" / "resume-manifest.json"
+    before = manifest.read_bytes()
+    assert pipeline.plan_batch(sources, output, resume=True)["items"][0]["action"] == "skip (resume)"
+    assert manifest.read_bytes() == before
+
+
+def test_plan_batch_inspects_nested_archive_without_writing_output(tmp_path):
+    import zipfile
+
+    bundle = tmp_path / "Example.cbz"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for number in (1, 2):
+            source = _make_cbz(tmp_path, f"Chapter_{number:02d}", 1)
+            archive.write(source, source.name)
+    pipeline = MangaPipeline(volume_mapping={1: [1, 2]})
+    output = tmp_path / "output"
+    plan = pipeline.plan_batch(bundle, output)
+    assert plan["items"][0]["title"] == "Example_Vol_01"
+    assert plan["items"][0]["chapters"] == ["Chapter_01.cbz", "Chapter_02.cbz"]
+    assert not output.exists()

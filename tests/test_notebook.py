@@ -143,3 +143,12 @@ def test_notebook_exposes_auto_levels_option():
     source = _config_cells()[0]
     assert 'Auto_Levels_EInk = False #@param {type:"boolean"}' in source
     assert "auto_levels=Auto_Levels_EInk" in source
+
+
+def test_notebook_dry_run_branches_before_processing():
+    source = _config_cells()[0]
+    assert 'Dry_Run = False #@param {type:"boolean"}' in source
+    assert 'Strict_Chapters = False #@param {type:"boolean"}' in source
+    assert "strict_chapters=Strict_Chapters" in source
+    assert "if Dry_Run:\n    plan = pipeline.plan_batch(" in source
+    assert "else:\n    results = pipeline.process_directory(" in source

@@ -6,6 +6,7 @@ import click
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
 from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES, parse_concurrency_option
@@ -72,6 +73,8 @@ def cli():
               help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
 @click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
               help="Clean washed-out scans with automatic black and white levels.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
+@click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
 def process(
     input_path: str,
     output_dir: str,
@@ -105,6 +108,8 @@ def process(
     workers: int,
     smart_upscale_min_dim: int,
     auto_levels: bool,
+    strict_chapters: bool,
+    dry_run: bool,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -159,6 +164,7 @@ def process(
             preserve_margin=preserve_margin,
             canvas=canvas,
             auto_merge_mode=auto_merge_mode,
+            strict_chapters=strict_chapters,
             volume_mapping=volume_mapping,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
@@ -176,12 +182,20 @@ def process(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
+    if dry_run:
+        try:
+            plan = pipeline.plan_batch(inp, out, resume=resume or zip_batch)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        _print_batch_plan(plan)
+        return
+
     if inp.is_file():
         try:
             stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
         except Exception as exc:
             from kira.resume import ResumeError
-            if isinstance(exc, (ResumeError, RuntimeError)):
+            if isinstance(exc, (ResumeError, RuntimeError, ValueError)):
                 raise click.ClickException(str(exc)) from exc
             raise
         item_results = getattr(pipeline, "_last_item_results", None)
@@ -198,7 +212,7 @@ def process(
                 stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
             except Exception as exc:
                 from kira.resume import ResumeError
-                if isinstance(exc, (ResumeError, RuntimeError)):
+                if isinstance(exc, (ResumeError, RuntimeError, ValueError)):
                     raise click.ClickException(str(exc)) from exc
                 raise
             item_results = getattr(pipeline, "_last_item_results", None)
@@ -280,13 +294,14 @@ def info():
 
 
 @cli.command(name="merge-volumes")
-@click.option("-i", "--input", "input_dir", required=True, type=str, help="Input directory containing chapter CBZ files or folders.")
+@click.option("-i", "--input", "input_dir", required=True, type=str, help="Input directory containing chapter archives, PDFs or image folders.")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output directory to save merged Volume CBZ files.")
 @click.option("-t", "--title", default=None, type=str, help="Manga title (optional - auto-detected if not provided).")
 @click.option("-m", "--mapping", default=None, type=str, help="Path to custom YAML/JSON chapter mapping file.")
 @click.option("--mode", default="official", show_default=True, type=click.Choice(["official", "chunks"]), help="Volume grouping mode: official division or fixed chapter chunks.")
 @click.option("--chapters-per-volume", default=0, show_default=True, type=int, help="Chapters per volume in chunks mode (or fallback when official division is unavailable).")
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
 def merge_volumes(
     input_dir: str,
     output_dir: str,
@@ -295,6 +310,7 @@ def merge_volumes(
     mode: str,
     chapters_per_volume: int,
     allow_estimated_fallback: bool,
+    strict_chapters: bool,
 ):
 
     """Merge individual chapter CBZ files or folders into official Volume archives."""
@@ -320,6 +336,7 @@ def merge_volumes(
             mode=mode,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
+            strict_chapters=strict_chapters,
         )
     except (ValueError, FileNotFoundError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -391,6 +408,8 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
               help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
 @click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
               help="Clean washed-out scans with automatic black and white levels.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
+@click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -409,6 +428,8 @@ def colab_run(
     workers: int,
     smart_upscale_min_dim: int,
     auto_levels: bool,
+    strict_chapters: bool,
+    dry_run: bool,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -475,6 +496,8 @@ def colab_run(
         session_name=session_name,
         auto_stop=auto_stop,
         auto_merge_mode=auto_merge_mode,
+        strict_chapters=strict_chapters,
+        dry_run=dry_run,
         volume_mapping=volume_mapping,
         chapters_per_volume=chapters_per_volume,
         allow_estimated_fallback=allow_estimated_fallback,
@@ -540,6 +563,18 @@ def colab_setup():
         console.print(f"[bold yellow]Warning:[/bold yellow] KCC major version {ver_match.group(1)} is below the supported threshold (>= 10). Reinstall with `pip install -U {kcc_source}`.")
         raise SystemExit(1)
     console.print("[bold green]Colab setup complete![/bold green]")
+
+
+def _print_batch_plan(plan):
+    table = Table(title="Kira Dry Run")
+    table.add_column("Item / Volume")
+    table.add_column("Mapping")
+    table.add_column("Action")
+    for item in plan["items"]:
+        table.add_row(Text(item["title"]), item["mapping_source"], item["action"])
+    console.print(table)
+    for warning in plan["warnings"]:
+        console.print(f"Warning: {warning}", markup=False)
 
 
 def _print_summary(stats_list):

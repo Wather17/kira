@@ -153,12 +153,13 @@ def validate_artifact(path: Path, expected_pages: Optional[int] = None) -> dict:
 class ResumeManifest:
     """Versioned JSON manifest stored beside outputs; unknown state fails closed."""
 
-    def __init__(self, output_dir: Path):
+    def __init__(self, output_dir: Path, *, create: bool = True):
         self.output_dir = Path(output_dir).resolve()
         self.state_dir = self.output_dir / ".kira"
         self.path = self.state_dir / "resume-manifest.json"
         self.lock_path = self.state_dir / "resume.lock"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
         self.data = self._load()
 
     def _load(self) -> dict:
@@ -276,6 +277,25 @@ class ResumeManifest:
 
     def get_item(self, item_id: str) -> Optional[dict]:
         return self.data["items"].get(item_id)
+
+    def can_skip(self, label: str, source_fingerprint: dict, config_fingerprint: str) -> bool:
+        """Preview a completed unit without mutating or locking the manifest."""
+        record = self.get_item(self.unit_id(label))
+        if not record or record.get("status") not in {"completed", "completed_fallback"}:
+            return False
+        if record.get("input") != source_fingerprint or record.get("config") != config_fingerprint:
+            return False
+        artifacts = record.get("artifacts") or []
+        if not artifacts:
+            return False
+        try:
+            for artifact in artifacts:
+                actual = validate_artifact(Path(artifact["path"]), artifact.get("pages"))
+                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                    return False
+        except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+            return False
+        return True
 
     def save_item(self, item_id: str, record: dict) -> None:
         self.data["items"][item_id] = record
