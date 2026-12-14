@@ -5,15 +5,18 @@ O **Kira** oferece uma interface de terminal rica, colorida e totalmente interat
 ```
 Usage: kira [OPTIONS] COMMAND [ARGS]...
 
-  Kira - AI Manga Upscaling & Kindle Converter Pipeline.
+  Kira - Manga Upscaling & Kindle Adaptation Pipeline.
 
 Commands:
   process        Run end-to-end upscale & Kindle conversion pipeline.
   colab-run      Provision a remote Google Colab GPU instance and run...
   merge-volumes  Merge individual chapter CBZ files or folders into...
-  colab-setup    Display environment verification & Google Drive mount...
+  audit          Audit an EPUB offline and write reproducible per-page evidence.
+  colab-setup    Install required dependencies inside a Google Colab notebook...
   info           Display system info, CUDA status, and available models.
 ```
+
+As opções globais são `kira --help` e `kira --version`. Use `kira <comando> --help` para ver a ajuda de cada comando.
 
 ---
 
@@ -29,30 +32,44 @@ kira process [OPÇÕES]
 
 | Flag / Parâmetro | Tipo | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.rar`) ou pasta contendo volumes/capítulos. |
+| `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf`) ou pasta contendo volumes/capítulos. |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de destino para os e-books gerados. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA (`RealESRGAN_x4plus_anime_6B`, `realesr-animevideov3`, `RealESRGAN_x4plus`). |
-| `-s, --scale` | `INT` | `4` | Fator de ampliação de escala do upscaler (2, 3 ou 4). |
-| `-t, --tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` desativa. |
-| `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). |
+| `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` usa o preset recomendado da GPU detectada (`detect_gpu_profile()`). |
+| `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). Os aliases `KPW3` e `K345` são aceitos por compatibilidade. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato do arquivo final (`EPUB`, `CBZ`, `KFX`). `AZW3`/`MOBI` são mapeados para EPUB com aviso (requisito do Send to Kindle). |
-| `--half / --no-half` | `FLAG` | Auto | Forçar ou desativar inferência em FP16 (Half-Precision). |
-| `--grayscale / --no-grayscale` | `FLAG` | `False` | Converter páginas para escala de cinza pura antes do upscale. |
-| `--manga-style / --webtoon` | `FLAG` | `--manga-style` | Leitura da direita para a esquerda (Mangá) ou rolagem contínua (Webtoon). |
-| `--gamma` | `FLOAT` | `1.0` | Correção gama de contraste para telas e-Ink (ex: 1.1 para tons mais escuros). |
+| `--grayscale / --color` | `FLAG` | `False` | Converte as páginas para tons de cinza depois do upscale. O padrão preserva a cor. |
+| `--gamma` | `FLOAT` | `1.0` | Fator de correção de gama passado ao KCC. |
 | `--cropping` | `INT` | `0` | Modo de corte automático do KCC (`0` desabilitado — preserva a página original, `1` margens, `2` margens + número de página). |
 | `--preserve-margin` | `INT` | `0` | Percentual de margem que o KCC preserva depois do crop. |
 | `--canvas / --no-canvas` | `FLAG` | Automático | Ativo para EPUB/K11. Use `--no-canvas` para desligar. |
-| `--canvas-top` / `--canvas-bottom` | `FLOAT` | `2.0` / `2.0` | Margens de segurança superior e inferior do canvas, em percentual. |
-| `--canvas-left` / `--canvas-right` | `FLOAT` | `3.0` / `3.0` | Margens de segurança laterais do canvas, em percentual. |
-| `--keep-extracted` | `FLAG` | `False` | Manter a pasta de imagens descompactadas após o término. |
-| `--keep-cbz / --no-keep-cbz`| `FLAG` | `--keep-cbz` | Salvar uma cópia das imagens ampliadas em `.cbz` na pasta de saída. |
+| `--canvas-top` | `FLOAT` | `2.0` | Margem superior do canvas, em percentual. |
+| `--canvas-bottom` | `FLOAT` | `2.0` | Margem inferior do canvas, em percentual. |
+| `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
+| `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
+| `--device` | `TEXT` | `None` | Dispositivo do upscale (`cuda`, `cpu` ou `mps`). Sem a opção, a seleção é automática. |
+| `--max-dim` | `INT` | `2400` | Tamanho máximo do lado mais longo de uma página ampliada, em pixels. |
+| `--keep-cbz / --no-cbz` | `FLAG` | `True` | Guarda um CBZ intermediário com as imagens ampliadas quando o formato principal é outro. |
 | `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles (`official` falha explicitamente se gerar 0 volumes sem fallback). |
 | `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
-| `--resume / --no-resume` | `FLAG` | `--no-resume` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
-| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
+| `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
+| `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
+| `--report / --no-report` | `FLAG` | `True` | Salva `batch_report.md` ao processar uma pasta em lote. |
+| `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
+| `--resume / --no-resume` | `FLAG` | `False` | Persistir retomada por item/volume em `OUTPUT/.kira`; refaz integralmente a unidade interrompida. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Ao validar todos os volumes, criar um ZIP com um arquivo independente por volume. Implica retomada; uma falha no ZIP pode ser repetida sem reprocessar os volumes. Fallback CBZ em lote EPUB bloqueia o ZIP. |
+| `--parallel-volumes` | `auto \| INT >= 1` | `1` | Número de volumes processados em paralelo (`auto` resolve conforme o perfil da GPU detectada). |
+| `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Máximo de volumes rodando upscale na GPU simultaneamente (`auto` usa o perfil da GPU; `1` habilita overlap GPU×CPU puro). |
+| `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco para reduzir a concorrência sob pressão e retomar após cooldown. |
+| `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada que dispara redução de slots concorrentes (`0 < low < high < 100`). |
+| `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
+| `--auto-levels / --no-auto-levels` | `FLAG` | `False` | Clareia o papel e reforça o contraste de scans lavados. |
+| `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
+| `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale das páginas. |
+| `-v, --verbose` | `FLAG` | `False` | Exibe logs adicionais, incluindo mensagens dos blocos do Real-ESRGAN. |
 
 ### Exemplos de Uso
 ```bash
@@ -77,6 +94,12 @@ kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode chunks 
 # Processar capítulos individualmente ou concatenados em um livro único sem auto-merge
 kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_chapters
 kira process -i "./pacote_capitulos.zip" -o "./kindle" --auto-merge-mode off_single
+
+# Paralelismo híbrido automático conforme a GPU detectada (com governador adaptativo de VRAM)
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --parallel-volumes auto --gpu-concurrency auto
+
+# Overlap GPU×CPU puro (2 volumes em andamento, 1 na GPU e 1 em KCC/Canvas) com retomada segura
+kira process -i "./Manga_Inputs" -o "./Kindle_Outputs" --parallel-volumes 2 --gpu-concurrency 1 --resume --zip-batch
 ```
 
 Em HQ, o EPUB guarda imagens de `1608×2172` pixels e declara `1072×1448`
@@ -84,6 +107,22 @@ para exibição em retrato. O conteúdo é encaixado sem distorção, com
 fundo detectado por página e margens independentes. O canvas exige o KCC.
 
 ---
+
+O Smart Upscale usa o maior lado da página. Em páginas duplas em paisagem (largura maior que 1,2 vez a altura), usa a altura. Páginas puladas ainda passam pelo limite de dimensões e pela conversão para cinza, se ativa. Para retomar uma execução criada antes do Smart Upscale, use `--smart-upscale-min-dim 0` para manter a configuração daquele lote.
+
+Para consultar o plano e verificar quais volumes concluídos seriam pulados, execute:
+
+```bash
+kira process -i "./capitulos" -o "./saida_kindle" --resume --dry-run
+```
+
+A tabela mostra os itens, a origem do mapeamento e a ação planejada. A saída do lote vem da execução normal. Na detecção automática, marcadores como `Story_Chapter_01` e `C01` indicam capítulos. Títulos como `Classic 01` continuam sendo processados como volumes independentes. No modo oficial, a auditoria sinaliza lacunas dentro da faixa local em volumes com capítulos presentes, além de arquivos sem associação. Ative `--strict-chapters` para tratar esses avisos como erro.
+
+Para ajustar o limite de um EPUB, use `--size-guard-mode auto --max-epub-mb 195`. O modo `auto` recomprime JPEGs e divide o livro em partes quando necessário. Use `compress` para apenas recomprimir, `warn` para receber um aviso ou `off` para desativar. Ao retomar uma execução anterior à guarda de tamanho, use `--size-guard-mode off` para manter a configuração do lote antigo.
+
+Se uma pasta de imagens e um arquivo tiverem o mesmo título de saída, como `Album` e `Album.cbz`, renomeie uma das entradas para processar os dois livros separadamente. O plano indica os nomes em conflito.
+
+Ao concluir um lote, consulte `OUTPUT/batch_report.md` para ver os livros, partes, páginas puladas, avisos e falhas. O `--dry-run` exibe o plano no terminal. Use `--no-report` para desativar a escrita do relatório no processamento de uma pasta.
 
 ## 2. `kira colab-run`
 Aloca uma máquina virtual com GPU NVIDIA no Google Colab remotamente, monta o Google Drive, executa o pipeline e desliga a VM automaticamente ao terminar.
@@ -99,26 +138,45 @@ kira colab-run [OPÇÕES]
 | :--- | :--- | :--- | :--- |
 | `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta/Arquivo de entrada no Google Drive (ex: `Manga_Inputs`). |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de saída no Google Drive (ex: `Kindle_Outputs`). |
-| `--gpu` | `CHOICE` | `T4` | Tipo de acelerador GPU no Colab (`T4`, `L4`, `A100`). |
+| `--gpu` | `CHOICE` | `L4` | Tipo de acelerador GPU no Colab (`T4`, `L4`, `A100`). Padrão `L4` (24 GB VRAM, Colab Pro / Compute Units); use `--gpu T4` no tier gratuito. |
 | `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo Real-ESRGAN a ser utilizado. |
 | `-p, --profile` | `CHOICE` | `K11` | Perfil do Kindle. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato de saída. |
 | `--cropping` | `INT` | `0` | Modo de corte automático do KCC. |
 | `--preserve-margin` | `INT` | `0` | Percentual de margem preservado pelo KCC. |
 | `--canvas / --no-canvas` | `FLAG` | Automático | Ativo para EPUB/K11. Use `--no-canvas` para desligar. |
-| `--canvas-top/bottom` | `FLOAT` | `2.0` / `2.0` | Margens verticais do canvas, em percentual. |
-| `--canvas-left/right` | `FLOAT` | `3.0` / `3.0` | Margens laterais do canvas, em percentual. |
-| `--session-name` | `TEXT` | `kira-gpu-worker` | Nome da sessão no Colab CLI. |
-| `--auto-stop / --no-stop` | `FLAG` | `--auto-stop` | Liberar a VM e parar a GPU imediatamente ao finalizar o lote. |
+| `--canvas-top` | `FLOAT` | `2.0` | Margem superior do canvas, em percentual. |
+| `--canvas-bottom` | `FLOAT` | `2.0` | Margem inferior do canvas, em percentual. |
+| `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
+| `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
+| `--tile` | `INT` | `600` | Tamanho inicial do bloco do Real-ESRGAN na GPU remota. |
+| `--auto-levels / --no-auto-levels` | `FLAG` | `False` | Clareia o papel e reforça o contraste de scans lavados. |
+| `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
+| `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale remoto. |
+| `--session-name` | `TEXT` | `kira-remote` | Nome da sessão no Colab CLI. |
+| `--auto-stop / --no-stop` | `FLAG` | `True` | Encerra a sessão ao final da execução. Use `--no-stop` para mantê-la aberta. |
 | `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles na execução remota. |
 | `--volume-mapping` | `TEXT` | `None` | Caminho no Google Drive para JSON/YAML customizado de volumes. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume em `chunks` (ou fallback em `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite estimativa via metadados quando a divisão oficial falhar. |
-| `--resume / --no-resume` | `FLAG` | `--no-resume` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
-| `--zip-batch / --no-zip-batch` | `FLAG` | `--no-zip-batch` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
+| `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |
+| `--max-epub-mb` | `FLOAT` | `195.0` | Orçamento de tamanho em MB decimais. Valores até zero desativam a guarda. |
+| `--report / --no-report` | `FLAG` | `True` | Salva `batch_report.md` ao processar uma pasta em lote. |
+| `--dry-run` | `FLAG` | `False` | Exibe o plano do lote, incluindo a origem do mapeamento e itens que a retomada pularia. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
+| `--resume / --no-resume` | `FLAG` | `False` | Guardar manifesto no destino do Drive e pular volumes concluídos ao repetir o comando. |
+| `--zip-batch / --no-zip-batch` | `FLAG` | `False` | Criar ZIP dos artefatos válidos após o lote completo; implica `--resume`. |
+| `--parallel-volumes` | `auto \| INT >= 1` | `auto` | Volumes em paralelo na VM Colab (`auto` resolve conforme T4/L4/A100). |
+| `--gpu-concurrency` | `auto \| INT >= 1` | `auto` | Slots simultâneos de upscale GPU (`auto` usa 1 na T4 e 2 na L4/A100). |
+| `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco na execução remota. |
+| `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada para throttling de concorrência. |
+| `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
 
 ### Exemplos de Uso
 ```bash
+# Rodar na nuvem do Google Colab usando o padrão L4 (24 GB VRAM, Colab Pro / Compute Units)
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs"
+
 # Rodar na nuvem do Google Colab usando GPU T4 gratuita
 kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 
@@ -143,10 +201,11 @@ kira merge-volumes [OPÇÕES]
 
 | Flag / Parâmetro | Tipo | Padrão | Descrição |
 | :--- | :--- | :--- | :--- |
-| `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta contendo os capítulos soltos (`.cbz`, `.zip` ou pastas). |
+| `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta contendo os capítulos soltos (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf` ou pastas). |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta para salvar os volumes oficiais gerados. |
 | `-t, --title` | `TEXT` | `None` | *(Opcional)* Título da obra. Se omitido, o Kira detecta automaticamente! |
 | `-m, --mapping` | `TEXT` | `None` | *(Opcional)* Caminho para arquivo YAML/JSON com divisão customizada. |
+| `--strict-chapters` | `FLAG` | `False` | Interrompe o merge ao detectar capítulos faltantes ou órfãos. |
 | `--mode` | `official \| chunks` | `official` | Modo de agrupamento: divisão oficial (custom -> catálogo local -> online) ou blocos fixos (`chunks`). |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado por `chapters / volumes` dos metadados quando a divisão oficial falhar. |
@@ -165,8 +224,28 @@ kira merge-volumes -i "./capitulos" -o "./volumes" -t "Death Note" --allow-estim
 
 ---
 
-## 4. `kira info`
-Exibe o status do hardware local, disponibilidade de CUDA, versões instaladas e tabela de modelos.
+## 4. `kira audit`
+
+Inspeciona um EPUB local e grava evidências por página em `report.json`. Aceita uma origem opcional para comparação visual e pode salvar prévias em um navegador compatível.
+
+| Flag / Parâmetro | Tipo | Padrão | Descrição |
+| :--- | :--- | :--- | :--- |
+| `--epub` **(Obrigatório)** | `PATH` | — | Arquivo EPUB a inspecionar. |
+| `-o, --report` **(Obrigatório)** | `PATH` | — | Pasta para o relatório e as prévias. |
+| `-i, --input` | `PATH` | `None` | CBZ, pasta de páginas ou imagem original. |
+| `--upscaled` | `PATH` | `None` | CBZ ou pasta após o upscale. Se fornecido, é a origem usada na comparação visual. |
+| `-p, --profile` | `CHOICE` | `K11` | Perfil da prévia. A opção aceita `K11`. |
+| `--preview / --no-preview` | `FLAG` | `True` | Gera prévias aproximadas se houver navegador compatível. |
+| `--baseline` | `PATH` | `None` | Relatório anterior para detectar mudanças. |
+
+```bash
+kira audit --epub "./kindle/Monster_Vol_01.epub" --upscaled "./upscaled-pages" --report "./audit" --no-preview
+```
+
+---
+
+## 5. `kira info`
+Exibe o status do hardware local, disponibilidade de CUDA, versões instaladas e tabela de modelos. O comando aceita apenas a opção de ajuda.
 
 ```bash
 kira info
@@ -174,8 +253,8 @@ kira info
 
 ---
 
-## 5. `kira colab-setup`
-Instala as dependências em um notebook Google Colab: pacotes Python, o KCC oficial via `pip install git+https://github.com/ciromattia/kcc.git` e utilitários de sistema. Valida o exit code de cada passo e a versão do KCC ao final — falha com mensagem clara em vez de concluir silenciosamente.
+## 6. `kira colab-setup`
+Instala as dependências no Python da sessão do Google Colab. Isso inclui a revisão do BasicSR compatível com Python 3.13, `requests`, `jedi`, o KCC oficial e os descompactadores do sistema. O comando interrompe o setup se uma instalação falhar ou se o KCC instalado for anterior à versão 10. Aceita apenas a opção de ajuda.
 
 ```bash
 kira colab-setup

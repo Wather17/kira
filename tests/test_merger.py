@@ -1,5 +1,6 @@
 import tempfile
 from pathlib import Path
+import pytest
 from PIL import Image
 from kira.merger import VolumeMerger
 from kira.utils import create_cbz_archive
@@ -382,3 +383,124 @@ def test_cli_merge_volumes_modes_and_validation(monkeypatch, tmp_path):
     assert ok.exit_code == 0, ok.output
     assert (tmp_path / "o4" / "MyManga_Vol_01.cbz").is_file()
     assert (tmp_path / "o4" / "MyManga_Vol_02.cbz").is_file()
+
+
+@pytest.mark.parametrize("broken_chapter", [False, True])
+def test_merge_volume_cleans_chapter_extractions(tmp_path, monkeypatch, broken_chapter):
+    import zipfile
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("kira.utils.is_colab", lambda: False)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    chapters = tmp_path / "chapters"
+    chapters.mkdir()
+    pages = tmp_path / "source"
+    pages.mkdir()
+    Image.new("RGB", (8, 12), "white").save(pages / "page.png")
+    create_cbz_archive(pages, chapters / "Chapter_01.cbz")
+    second = chapters / "Chapter_02.cbz"
+    if broken_chapter:
+        second.write_bytes(b"invalid chapter")
+    else:
+        create_cbz_archive(pages, second)
+
+    merger = VolumeMerger(manga_title="Book")
+    temp_root = scratch / "kira_temp"
+    assert not temp_root.exists()
+    args = (1, [1, 2], chapters, tmp_path / "output")
+    if broken_chapter:
+        with pytest.raises(zipfile.BadZipFile):
+            merger.merge_volume(*args, meta={}, vol_covers={})
+    else:
+        result = merger.merge_volume(*args, meta={}, vol_covers={})
+        with zipfile.ZipFile(result) as archive:
+            assert archive.namelist() == ["0001.png", "0002.png", "ComicInfo.xml"]
+
+    assert list(temp_root.iterdir()) == []
+
+
+def test_merge_pdf_chapters(tmp_path):
+    import zipfile
+    from PIL import Image
+    from kira.merger import discover_chapter_items
+
+    chapters = tmp_path / "chapters"
+    nested = chapters / "scans"
+    nested.mkdir(parents=True)
+    with Image.new("RGB", (36, 48), "white") as page:
+        first = nested / "Chapter_01.PDF"
+        second = nested / "Chapter_02.pdf"
+        for source in (first, second):
+            page.save(source, "PDF")
+
+    merger = VolumeMerger("Example")
+    assert discover_chapter_items(chapters) == [first, second]
+    matches = merger.find_chapter_files(chapters, 1) + merger.find_chapter_files(chapters, 2)
+    assert matches == [first, second]
+    volume = merger.merge_chapter_group(1, matches, tmp_path / "volumes", meta={}, vol_covers={})
+    with zipfile.ZipFile(volume) as archive:
+        assert sum(name.endswith(".jpg") for name in archive.namelist()) == 2
+
+
+def test_audit_missing_and_orphan_chapters_before_merge(tmp_path, monkeypatch, capsys):
+    from kira.providers import OnlineMangaProvider
+
+    source = tmp_path / "Manga"
+    source.mkdir()
+    for chapter in (1, 2, 4, 999):
+        folder = source / f"Chapter_{chapter:03d}"
+        folder.mkdir()
+        Image.new("L", (10, 10), "white").save(folder / "001.png")
+    mapping = {1: [1, 2, 3, 4], 2: [5, 6]}
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", lambda title: {})
+
+    merger = VolumeMerger("Manga")
+    audit = merger.audit_mapping(source, mapping)
+    assert audit["missing_by_volume"] == {1: [3]}
+    assert audit["orphan_files"] == [source / "Chapter_999"]
+    assert len(audit["matched_by_volume"][1]) == 3
+    with pytest.raises(ValueError, match="Missing chapters.*3"):
+        merger.merge_all_volumes(source, tmp_path / "strict", mapping=mapping, strict_chapters=True)
+    assert not (tmp_path / "strict").exists()
+
+    merged = merger.merge_all_volumes(source, tmp_path / "volumes", mapping=mapping)
+    assert len(merged) == 1
+    assert merger.last_audit == audit
+    log = capsys.readouterr().out
+    assert "Missing chapters in volume 01: 3" in log
+    assert "Orphan chapter files: Chapter_999" in log
+
+
+@pytest.mark.parametrize("wiki,expected", [(True, "wikipedia"), (False, "mangadex")])
+def test_volume_plan_records_actual_online_mapping_source(tmp_path, monkeypatch, wiki, expected):
+    from kira.providers import OnlineMangaProvider
+
+    mapping = {1: [1]}
+    (tmp_path / "Chapter_001.cbz").touch()
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
+    monkeypatch.setattr(
+        OnlineMangaProvider, "fetch_wikipedia_volume_mapping", lambda title, meta: mapping if wiki else None,
+    )
+    monkeypatch.setattr(OnlineMangaProvider, "_resolve_mangadex_candidates", lambda *args, **kwargs: [{"id": "test"}])
+    monkeypatch.setattr(OnlineMangaProvider, "_request_with_retry", lambda *args: type(
+        "Response", (), {"status_code": 200, "json": lambda self: {"volumes": {}}},
+    )())
+    monkeypatch.setattr(OnlineMangaProvider, "_parse_mangadex_aggregate", lambda values: mapping)
+    merger = VolumeMerger("Unknown Test Series")
+    assert len(merger.plan_volumes(tmp_path)) == 1
+    assert merger.last_mapping_source == expected
+
+
+def test_find_chapter_files_requires_prefix_at_a_word_boundary(tmp_path):
+    from kira.merger import has_chapter_prefix
+
+    explicit = ["Story_Chapter_01.cbz", "C01.cbz", "Chapter-01.cbr", "Capítulo 01.pdf"]
+    ordinary = ["Classic 01.cbz", "Tech 01.cbz"]
+    for name in explicit + ordinary:
+        (tmp_path / name).touch()
+
+    assert {path.name for path in VolumeMerger().find_chapter_files(tmp_path, 1)} == set(explicit)
+    assert all(has_chapter_prefix(name) for name in explicit)
+    assert not any(has_chapter_prefix(name) for name in ordinary)

@@ -338,3 +338,144 @@ def test_manifest_lock_recovers_after_heartbeat_expiry(tmp_path):
         assert manifest.lock_path.exists()
     assert not manifest.lock_path.exists()
     assert list(manifest.state_dir.glob("resume.stale-*.lock"))
+
+
+def test_manifest_locked_serializes_concurrent_threads_without_resume_error(tmp_path):
+    import threading
+
+    worker_count = 4
+    start_barrier = threading.Barrier(worker_count)
+    errors = []
+
+    def writer(idx: int) -> None:
+        try:
+            start_barrier.wait(timeout=5)
+            store = ResumeManifest(tmp_path)
+            with store.locked():
+                store.save_item(
+                    f"item-{idx}",
+                    {"label": f"Volume_{idx:02d}", "status": "completed", "artifacts": []},
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(worker_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert errors == []
+    manifest = ResumeManifest(tmp_path)
+    assert not manifest.lock_path.exists()
+    assert sorted(manifest.data["items"].keys()) == [f"item-{i}" for i in range(worker_count)]
+
+
+def test_process_unit_runs_processing_stage_outside_manifest_lock(tmp_path):
+    import threading
+
+    output = tmp_path / "out"
+    output.mkdir()
+    both_processing = threading.Barrier(2)
+    errors = []
+
+    def run_unit(idx: int) -> None:
+        try:
+            source = _make_input(tmp_path, f"ParallelUnit_{idx:02d}")
+            store = ResumeManifest(output)
+            stage_dir = store.state_dir / "staging" / f"u{idx}"
+
+            def fake_process(staging: Path) -> dict:
+                both_processing.wait(timeout=5)
+                target = staging / f"ParallelUnit_{idx:02d}.cbz"
+                shutil.copy2(source, target)
+                return {
+                    "title": f"ParallelUnit_{idx:02d}",
+                    "input": str(source),
+                    "output": str(target),
+                    "pages": 1,
+                    "time_seconds": 0.1,
+                    "size_mb": 0.01,
+                    "status": "ok",
+                    "requested_format": "CBZ",
+                }
+
+            store.process_unit(
+                item_id=store.unit_id(f"unit-{idx}"),
+                label=f"ParallelUnit_{idx:02d}",
+                source_fingerprint={"sha256": f"hash-{idx}"},
+                config_fingerprint="cfg-hash",
+                stage_dir=stage_dir,
+                process=fake_process,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_unit, args=(i,)) for i in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["items"]) == 2
+    assert all(rec["status"] == "completed" for rec in manifest["items"].values())
+
+
+@pytest.mark.parametrize("second_config", ["initial-config", "different-config"])
+def test_concurrent_execution_preserves_the_first_completed_checkpoint(tmp_path, second_config):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    output = tmp_path / "out"
+    manifest = ResumeManifest(output)
+    label = "concurrent volume"
+    unit_id = manifest.unit_id(label)
+    fingerprint = {"source": "same-book"}
+    red_started, blue_started = Event(), Event()
+    red_ready, blue_ready = Event(), Event()
+
+    def run(color, config, started, ready):
+        def convert(stage):
+            started.set()
+            assert ready.wait(timeout=10)
+            images = stage / "images"
+            images.mkdir()
+            Image.new("RGB", (8, 8), color).save(images / "001.png")
+            artifact = create_cbz_archive(images, stage / "book.cbz")
+            return {"title": color, "output": str(artifact), "pages": 1, "requested_format": "CBZ"}
+
+        return ResumeManifest(output).process_unit(
+            item_id=unit_id, label=label, source_fingerprint=fingerprint, config_fingerprint=config,
+            stage_dir=tmp_path / color, process=convert,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        red = executor.submit(run, "red", "initial-config", red_started, red_ready)
+        blue = None
+        try:
+            assert red_started.wait(timeout=10)
+            blue = executor.submit(run, "blue", second_config, blue_started, blue_ready)
+            assert blue_started.wait(timeout=10)
+            red_ready.set()
+            result = red.result(timeout=10)
+            assert result["resume_state"] == "processed"
+            checkpoint = ResumeManifest(output).get_item(unit_id)
+            assert checkpoint["status"] == "completed"
+            published = Path(result["output"]).read_bytes()
+        finally:
+            red_ready.set()
+            blue_ready.set()
+        if second_config == "initial-config":
+            reused = blue.result(timeout=10)
+            assert reused["resume_state"] == "skipped"
+            assert reused["title"] == "red"
+        else:
+            with pytest.raises(ResumeError, match="Input or configuration changed"):
+                blue.result(timeout=10)
+
+    reloaded = ResumeManifest(output)
+    assert reloaded.get_item(unit_id) == checkpoint
+    assert reloaded.can_skip(label, fingerprint, "initial-config")
+    assert Path(result["output"]).read_bytes() == published

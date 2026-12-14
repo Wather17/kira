@@ -9,7 +9,7 @@ Este guia orienta o passo a passo completo para configurar o **Kira Manga Pipeli
 Antes de instalar o Kira, certifique-se de que sua máquina possui:
 - **Python**: Versão 3.10 ou superior (`python3 --version`).
 - **Git**: Para clonar o repositório (`git --version`).
-- **Placa de Vídeo (Opcional)**: GPU NVIDIA com suporte a CUDA para aceleração local por IA (se você não tiver GPU NVIDIA local, poderá usar o comando `kira colab-run` para processar gratuitamente na nuvem do Google Colab).
+- **Placa de Vídeo (Opcional)**: GPU NVIDIA com suporte a CUDA para aceleração local por IA (se você não tiver GPU NVIDIA local, poderá usar o comando `kira colab-run` para processar em uma GPU remota no Google Colab).
 - **Descompactadores de Sistema (Opcional, para arquivos `.rar` / `.cbr`)**:
   ```bash
   # No Debian / Ubuntu / WSL2:
@@ -55,7 +55,7 @@ Sem o KCC, o Kira usa o fallback CBZ e informa isso no processamento.
 Para executar a suíte local sem instalar ferramentas opcionais:
 ```bash
 python -m pip install --no-deps -e .
-python -m pip install pytest numpy Pillow opencv-python-headless natsort requests PyYAML click rich tqdm rarfile
+python -m pip install pytest numpy Pillow opencv-python-headless natsort requests PyYAML click rich tqdm rarfile "pypdfium2>=4.0"
 python -m pytest tests/ -q
 ```
 
@@ -64,18 +64,28 @@ Execute o comando de ajuda para confirmar que o executável `kira` está ativo:
 ```bash
 kira --help
 ```
-Você verá a tela de boas-vindas com todos os subcomandos disponíveis (`process`, `colab-run`, `merge-volumes`, `colab-setup`, `info`).
+Você verá a tela de boas-vindas com todos os subcomandos disponíveis (`process`, `colab-run`, `merge-volumes`, `audit`, `colab-setup`, `info`).
 
 ---
 
 ## 3. Primeiro Teste Local: Processando um Mangá
 
-### Cenário A: Processar um Volume Completo (`.cbz`, `.zip` ou pasta)
+### Cenário A: Processar um Volume Completo (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf` ou pasta)
 Crie as pastas padrão ou aponte diretamente para os seus arquivos:
 ```bash
 # Processar um arquivo único para Kindle Paperwhite 5 em EPUB
 kira process -i "./meu_manga_vol_01.cbz" -o "./saida_kindle" -p KPW5 -f EPUB
 ```
+
+Um PDF também pode ser usado como entrada, inclusive como capítulo avulso.
+O Kira renderiza as páginas em ordem a 200 DPI com `pypdfium2` e rejeita PDFs
+sem páginas, corrompidos ou protegidos por senha.
+
+```bash
+kira process -i "./meu_manga_vol_01.pdf" -o "./saida_kindle" -f CBZ
+```
+
+O comando gera `meu_manga_vol_01.cbz` na pasta de saída.
 
 ### Cenário B: Processar uma Pasta Inteira em Lote
 ```bash

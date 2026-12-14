@@ -1,4 +1,3 @@
-import os
 import sys
 from typing import Optional
 from pathlib import Path
@@ -7,11 +6,14 @@ import click
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from kira.canvas import DEFAULT_CANVAS, CanvasConfig, CanvasError
-from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES
+from kira.pipeline import MangaPipeline, VALID_AUTO_MERGE_MODES, parse_concurrency_option
+from kira.resources import GovernorConfig
 from kira.converter import KINDLE_PROFILES, PROFILE_ALIASES, KindleConverter
-from kira.upscaler import MODEL_URLS, MangaUpscaler
+from kira.size_guard import DEFAULT_MAX_EPUB_MB, SIZE_GUARD_MODES, SizeGuardConfig
+from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MODEL_URLS, MangaUpscaler
 from kira.utils import is_colab, resolve_google_drive_path
 
 PROFILE_CHOICES = list(KINDLE_PROFILES.keys()) + list(PROFILE_ALIASES.keys())
@@ -60,8 +62,26 @@ def cli():
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
+@click.option("--parallel-volumes", default="1", show_default=True, type=str, help="Number of volumes to process concurrently ('auto' detects GPU profile, or integer >= 1).")
+@click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
+@click.option("--adaptive-vram/--no-adaptive-vram", default=True, show_default=True, help="Enable adaptive VRAM/RAM/disk governor to throttle concurrency under pressure.")
+@click.option("--vram-high-watermark", default=80.0, show_default=True, type=float, help="VRAM usage percentage threshold to throttle GPU concurrency.")
+@click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
 @click.option("-w", "--workers", default=2, type=int, help="Number of concurrent worker threads for page upscaling (default: 2).")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Show verbose output (including Real-ESRGAN tile logs).")
+@click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
+              default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
+              help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
+@click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
+              help="Clean washed-out scans with automatic black and white levels.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
+@click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
+@click.option("--size-guard-mode", default="auto", type=click.Choice(SIZE_GUARD_MODES), show_default=True,
+              help="Policy for EPUB files over the upload budget.")
+@click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
+              help="EPUB size budget in decimal MB. Use 0 or less to disable.")
+@click.option("--report/--no-report", "write_report", default=True, show_default=True,
+              help="Write batch_report.md after processing a batch directory.")
 def process(
     input_path: str,
     output_dir: str,
@@ -87,7 +107,19 @@ def process(
     allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
+    parallel_volumes: str,
+    gpu_concurrency: str,
+    adaptive_vram: bool,
+    vram_high_watermark: float,
+    vram_low_watermark: float,
     workers: int,
+    smart_upscale_min_dim: int,
+    auto_levels: bool,
+    strict_chapters: bool,
+    dry_run: bool,
+    size_guard_mode: str,
+    max_epub_mb: float,
+    write_report: bool,
     verbose: bool
 ):
     """Run full pipeline: extract -> Real-ESRGAN upscale -> Kindle adaptation (KCC)."""
@@ -117,6 +149,19 @@ def process(
         raise click.ClickException("--canvas currently requires --format EPUB")
 
     try:
+        SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
+        parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
+        parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
+        GovernorConfig(
+            enabled=adaptive_vram,
+            max_concurrency=1,
+            high_vram_pct=vram_high_watermark,
+            low_vram_pct=vram_low_watermark,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    try:
         pipeline = MangaPipeline(
             model_name=model,
             tile=tile,
@@ -130,22 +175,41 @@ def process(
             preserve_margin=preserve_margin,
             canvas=canvas,
             auto_merge_mode=auto_merge_mode,
+            strict_chapters=strict_chapters,
+            size_guard_mode=size_guard_mode,
+            max_epub_mb=max_epub_mb,
+            write_report=write_report,
             volume_mapping=volume_mapping,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
             keep_upscaled_cbz=keep_cbz,
             verbose=verbose,
-            workers=workers
+            workers=workers,
+            smart_upscale_min_dim=smart_upscale_min_dim,
+            auto_levels=auto_levels,
+            parallel_volumes=parsed_parallel_volumes,
+            gpu_concurrency=parsed_gpu_concurrency,
+            adaptive_vram=adaptive_vram,
+            vram_high_watermark=vram_high_watermark,
+            vram_low_watermark=vram_low_watermark,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+
+    if dry_run:
+        try:
+            plan = pipeline.plan_batch(inp, out, resume=resume or zip_batch)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        _print_batch_plan(plan)
+        return
 
     if inp.is_file():
         try:
             stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
         except Exception as exc:
             from kira.resume import ResumeError
-            if isinstance(exc, (ResumeError, RuntimeError)):
+            if isinstance(exc, (ResumeError, RuntimeError, ValueError)):
                 raise click.ClickException(str(exc)) from exc
             raise
         item_results = getattr(pipeline, "_last_item_results", None)
@@ -162,7 +226,7 @@ def process(
                 stats = pipeline.process_item(inp, out, resume=resume or zip_batch)
             except Exception as exc:
                 from kira.resume import ResumeError
-                if isinstance(exc, (ResumeError, RuntimeError)):
+                if isinstance(exc, (ResumeError, RuntimeError, ValueError)):
                     raise click.ClickException(str(exc)) from exc
                 raise
             item_results = getattr(pipeline, "_last_item_results", None)
@@ -177,6 +241,9 @@ def process(
             except (OSError, RuntimeError) as exc:
                 raise click.ClickException(str(exc)) from exc
             _print_summary(results)
+            report = getattr(pipeline, "last_report_path", None)
+            if isinstance(report, Path):
+                console.print(f"Batch report: {report}", markup=False)
             failures = getattr(pipeline, "last_failures", [])
             if failures:
                 details = "; ".join(
@@ -244,13 +311,14 @@ def info():
 
 
 @cli.command(name="merge-volumes")
-@click.option("-i", "--input", "input_dir", required=True, type=str, help="Input directory containing chapter CBZ files or folders.")
+@click.option("-i", "--input", "input_dir", required=True, type=str, help="Input directory containing chapter archives, PDFs or image folders.")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output directory to save merged Volume CBZ files.")
 @click.option("-t", "--title", default=None, type=str, help="Manga title (optional - auto-detected if not provided).")
 @click.option("-m", "--mapping", default=None, type=str, help="Path to custom YAML/JSON chapter mapping file.")
 @click.option("--mode", default="official", show_default=True, type=click.Choice(["official", "chunks"]), help="Volume grouping mode: official division or fixed chapter chunks.")
 @click.option("--chapters-per-volume", default=0, show_default=True, type=int, help="Chapters per volume in chunks mode (or fallback when official division is unavailable).")
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
 def merge_volumes(
     input_dir: str,
     output_dir: str,
@@ -259,6 +327,7 @@ def merge_volumes(
     mode: str,
     chapters_per_volume: int,
     allow_estimated_fallback: bool,
+    strict_chapters: bool,
 ):
 
     """Merge individual chapter CBZ files or folders into official Volume archives."""
@@ -284,6 +353,7 @@ def merge_volumes(
             mode=mode,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
+            strict_chapters=strict_chapters,
         )
     except (ValueError, FileNotFoundError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -323,7 +393,7 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @cli.command(name="colab-run")
 @click.option("-i", "--input", "input_path", required=True, type=str, help="Input folder/file in Google Drive (e.g. Manga_Inputs).")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output folder in Google Drive (e.g. Kindle_Outputs).")
-@click.option("--gpu", default="T4", type=click.Choice(["T4", "L4", "A100"]), help="Google Colab GPU accelerator type.")
+@click.option("--gpu", default="L4", show_default=True, type=click.Choice(["T4", "L4", "A100"]), help="Google Colab GPU accelerator type (L4 default; pass --gpu T4 for free tier).")
 @click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Real-ESRGAN model to use.")
 @click.option("-p", "--profile", default="K11", type=click.Choice(PROFILE_CHOICES), help="Target Kindle profile.")
 
@@ -345,6 +415,24 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("--allow-estimated-fallback/--no-estimated-fallback", default=False, show_default=True, help="Allow metadata-based chapters-per-volume estimation when official division is unavailable.")
 @click.option("--resume/--no-resume", default=False, show_default=True, help="Persist item/volume progress in OUTPUT/.kira and safely resume a batch.")
 @click.option("--zip-batch/--no-zip-batch", default=False, show_default=True, help="After every volume validates, package the independent books in one ZIP. Implies --resume.")
+@click.option("--parallel-volumes", default="auto", show_default=True, type=str, help="Number of volumes to process concurrently on Colab ('auto' detects GPU profile, or integer >= 1).")
+@click.option("--gpu-concurrency", default="auto", show_default=True, type=str, help="Max volumes running GPU upscaling concurrently ('auto' uses GPU profile, or integer >= 1).")
+@click.option("--adaptive-vram/--no-adaptive-vram", default=True, show_default=True, help="Enable adaptive VRAM/RAM/disk governor on Colab.")
+@click.option("--vram-high-watermark", default=80.0, show_default=True, type=float, help="VRAM usage percentage threshold to throttle GPU concurrency.")
+@click.option("--vram-low-watermark", default=60.0, show_default=True, type=float, help="VRAM usage percentage threshold to resume GPU concurrency after cooldown.")
+@click.option("--smart-upscale-min-dim", type=click.IntRange(min=0),
+              default=DEFAULT_SMART_UPSCALE_MIN_DIM, show_default=True,
+              help="Skip AI on high-resolution pages. 0 forces upscale on all pages.")
+@click.option("--auto-levels/--no-auto-levels", default=False, show_default=True,
+              help="Clean washed-out scans with automatic black and white levels.")
+@click.option("--strict-chapters", is_flag=True, help="Abort on missing or orphan chapters.")
+@click.option("--dry-run", is_flag=True, help="Show the processing plan without writing outputs.")
+@click.option("--size-guard-mode", default="auto", type=click.Choice(SIZE_GUARD_MODES), show_default=True,
+              help="Policy for EPUB files over the upload budget.")
+@click.option("--max-epub-mb", default=DEFAULT_MAX_EPUB_MB, type=float, show_default=True,
+              help="EPUB size budget in decimal MB. Use 0 or less to disable.")
+@click.option("--report/--no-report", "write_report", default=True, show_default=True,
+              help="Write batch_report.md after processing a batch directory.")
 def colab_run(
     input_path: str,
     output_dir: str,
@@ -361,6 +449,13 @@ def colab_run(
     canvas_right: float,
     tile: int,
     workers: int,
+    smart_upscale_min_dim: int,
+    auto_levels: bool,
+    strict_chapters: bool,
+    dry_run: bool,
+    size_guard_mode: str,
+    max_epub_mb: float,
+    write_report: bool,
     session_name: str,
     auto_stop: bool,
     auto_merge_mode: str,
@@ -369,6 +464,11 @@ def colab_run(
     allow_estimated_fallback: bool,
     resume: bool,
     zip_batch: bool,
+    parallel_volumes: str,
+    gpu_concurrency: str,
+    adaptive_vram: bool,
+    vram_high_watermark: float,
+    vram_low_watermark: float,
 ):
     """Provision a remote Google Colab GPU instance and run the pipeline headlessly."""
     from kira.colab_runner import run_pipeline_on_colab
@@ -376,6 +476,18 @@ def colab_run(
         raise click.ClickException("--chapters-per-volume must be >= 0.")
     if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
         raise click.ClickException("--chapters-per-volume must be > 0 when --auto-merge-mode chunks is selected.")
+    try:
+        SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
+        parsed_parallel_volumes = parse_concurrency_option(parallel_volumes, "--parallel-volumes")
+        parsed_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "--gpu-concurrency")
+        GovernorConfig(
+            enabled=adaptive_vram,
+            max_concurrency=1,
+            high_vram_pct=vram_high_watermark,
+            low_vram_pct=vram_low_watermark,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     try:
         CanvasConfig(
             enabled=canvas_enabled,
@@ -399,6 +511,8 @@ def colab_run(
         output_format=output_format,
         tile=tile,
         workers=workers,
+        smart_upscale_min_dim=smart_upscale_min_dim,
+        auto_levels=auto_levels,
         cropping=cropping,
         preserve_margin=preserve_margin,
         canvas_enabled=canvas_enabled,
@@ -409,55 +523,88 @@ def colab_run(
         session_name=session_name,
         auto_stop=auto_stop,
         auto_merge_mode=auto_merge_mode,
+        strict_chapters=strict_chapters,
+        dry_run=dry_run,
+        size_guard_mode=size_guard_mode,
+        max_epub_mb=max_epub_mb,
+        write_report=write_report,
         volume_mapping=volume_mapping,
         chapters_per_volume=chapters_per_volume,
         allow_estimated_fallback=allow_estimated_fallback,
         resume=resume,
         zip_batch=zip_batch,
+        parallel_volumes=parsed_parallel_volumes,
+        gpu_concurrency=parsed_gpu_concurrency,
+        adaptive_vram=adaptive_vram,
+        vram_high_watermark=vram_high_watermark,
+        vram_low_watermark=vram_low_watermark,
     )
     if not success:
         sys.exit(1)
 
 
 @cli.command(name="colab-setup")
-
 def colab_setup():
     """Install required dependencies inside a Google Colab notebook environment."""
+    import re
     import shutil
     import subprocess
+
+    from kira.colab_runner import COLAB_SYSTEM_COMMANDS
 
     console.print("[bold cyan]Installing Kira dependencies for Google Colab...[/bold cyan]")
 
     kcc_source = "git+https://github.com/ciromattia/kcc.git"
-    pip_cmd = f"pip install -q torch torchvision realesrgan natsort tqdm Pillow opencv-python rich click PyYAML rarfile {kcc_source}"
-    apt_cmd = "apt-get update -qq && apt-get install -y -qq p7zip-full unrar"
+    packages = [
+        "torch>=2.0.0", "torchvision>=0.15.0",
+        "basicsr @ git+https://github.com/Disty0/BasicSR.git@23c1fb6f5c559ef5ce7ad657f2fa56e41b121754",
+        "realesrgan>=0.3.0", "natsort>=8.0.0", "tqdm>=4.64.0", "Pillow>=9.0.0",
+        "opencv-python>=4.5.0", "rich>=12.0.0", "click>=8.0.0", "PyYAML>=6.0",
+        "rarfile>=4.0", "pypdfium2>=4.0", "requests>=2.28.0", "jedi>=0.16", kcc_source,
+    ]
+    pip_cmd = [sys.executable, "-m", "pip", "install", "-q", *packages]
 
-    if os.system(pip_cmd) != 0:
-        console.print("[bold red]Error:[/bold red] Failed to install Python packages (pip). Check the network/package availability.")
-        raise SystemExit(1)
-
-    if os.system(apt_cmd) != 0:
-        console.print("[bold red]Error:[/bold red] Failed to install system packages (apt-get). Check the network/package availability.")
-        raise SystemExit(1)
+    for command in (pip_cmd, *COLAB_SYSTEM_COMMANDS):
+        try:
+            subprocess.run(list(command), check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            step = "pip install" if command is pip_cmd else f"apt-get {command[1]}"
+            console.print(f"[bold red]Error:[/bold red] {step} failed: {exc}")
+            raise SystemExit(1) from exc
 
     kcc_bin = shutil.which("kcc-c2e") or shutil.which("kcc")
     if not kcc_bin:
         console.print(f"[bold red]Error:[/bold red] KCC binary (kcc-c2e) not found after installation. Re-run `pip install {kcc_source}` and check PATH.")
         raise SystemExit(1)
 
-    version_res = subprocess.run([kcc_bin], capture_output=True, text=True, timeout=60)
-    version_line = (version_res.stdout or version_res.stderr).splitlines()[:1]
+    try:
+        version_res = subprocess.run([kcc_bin, "--help"], capture_output=True, text=True, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)
+        console.print(f"[bold red]Error:[/bold red] KCC help check failed: {detail}")
+        raise SystemExit(1) from exc
+
+    version_text = "\n".join((version_res.stdout, version_res.stderr)).strip()
+    version_line = version_text.splitlines()[:1]
     console.print(f"[bold green]KCC detected: {version_line[0] if version_line else kcc_bin}[/bold green]")
 
-    import re
-    ver_match = re.search(r"v(\d+)(?:\.(\d+))?", (version_res.stdout or version_res.stderr))
-    if ver_match:
-        major = int(ver_match.group(1))
-        if 0 < major < 10:
-            console.print(f"[bold yellow]Warning:[/bold yellow] KCC major version {major} is below the supported threshold (>= 10). Reinstall with `pip install -U {kcc_source}`.")
-            raise SystemExit(1)
+    ver_match = re.search(r"\bv(\d+)(?:\.(\d+))?", version_text)
+    if ver_match and int(ver_match.group(1)) < 10:
+        console.print(f"[bold yellow]Warning:[/bold yellow] KCC major version {ver_match.group(1)} is below the supported threshold (>= 10). Reinstall with `pip install -U {kcc_source}`.")
+        raise SystemExit(1)
     console.print("[bold green]Colab setup complete![/bold green]")
 
+
+def _print_batch_plan(plan):
+    table = Table(title="Kira Dry Run")
+    table.add_column("Item / Volume")
+    table.add_column("Mapping")
+    table.add_column("Action")
+    for item in plan["items"]:
+        table.add_row(Text(item["title"]), item["mapping_source"], item["action"])
+    console.print(table)
+    for warning in plan["warnings"]:
+        console.print(f"Warning: {warning}", markup=False)
 
 
 def _print_summary(stats_list):
@@ -478,14 +625,17 @@ def _print_summary(stats_list):
             status_label = "FALLBACK CBZ" + (" (SKIPPED)" if resume_state == "skipped" else "")
         else:
             status_label = {"skipped": "SKIPPED", "resumed": "RESUMED"}.get(resume_state, "OK")
-        table.add_row(
-            str(item['title']),
-            str(item['pages']),
-            f"{item['time_seconds']:.1f}",
-            f"{item['size_mb']:.2f}",
-            Path(str(item['output'])).name,
-            status_label
-        )
+        if item.get("size_warning"):
+            status_label += " (SIZE WARNING)"
+        for output in item.get("output_parts") or [item]:
+            table.add_row(
+                str(item['title']),
+                str(output['pages']),
+                f"{item['time_seconds']:.1f}",
+                f"{output['size_mb']:.2f}",
+                Path(str(output['output'])).name,
+                status_label,
+            )
     console.print("\n")
     console.print(table)
 

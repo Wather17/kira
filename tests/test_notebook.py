@@ -57,6 +57,11 @@ def test_notebook_has_one_canonical_pipeline_configuration():
         "Chapters_Per_Volume",
         "Allow_Estimated_Fallback",
         "Volume_Mapping_File",
+        "Parallel_Volumes",
+        "GPU_Concurrency",
+        "Adaptive_VRAM_Governor",
+        "VRAM_High_Watermark_Pct",
+        "VRAM_Low_Watermark_Pct",
     ):
         assert parameter in source
 
@@ -82,6 +87,16 @@ def test_notebook_configuration_matches_cli_choices():
     assert "auto_merge_mode=Auto_Merge_Mode" in source
     assert "chapters_per_volume=Chapters_Per_Volume" in source
     assert "allow_estimated_fallback=Allow_Estimated_Fallback" in source
+    assert 'Parallel_Volumes = "auto" #@param ["auto", "1", "2", "3", "4"]' in source
+    assert 'GPU_Concurrency = "auto" #@param ["auto", "1", "2", "3"]' in source
+    assert 'Adaptive_VRAM_Governor = True #@param {type:"boolean"}' in source
+    assert 'VRAM_High_Watermark_Pct = 80 #@param {type:"integer"}' in source
+    assert 'VRAM_Low_Watermark_Pct = 60 #@param {type:"integer"}' in source
+    assert "parallel_volumes=Parallel_Volumes" in source
+    assert "gpu_concurrency=GPU_Concurrency" in source
+    assert "adaptive_vram=Adaptive_VRAM_Governor" in source
+    assert "vram_high_watermark=float(VRAM_High_Watermark_Pct)" in source
+    assert "vram_low_watermark=float(VRAM_Low_Watermark_Pct)" in source
     assert "pipeline.last_failures" in source
     assert "raise RuntimeError" in source
 
@@ -116,3 +131,39 @@ def test_bootstrap_repairs_colab_ipython_before_strict_dependency_check():
 
     assert source.index(kcc_install) < source.index(jedi_install) < source.index(pip_check)
     assert '"Validar dependências Python"' in source
+
+
+def test_notebook_exposes_smart_upscale_threshold():
+    source = _config_cells()[0]
+    assert 'Smart_Upscale_Min_Dim = 2000 #@param {type:"integer"}' in source
+    assert "smart_upscale_min_dim=Smart_Upscale_Min_Dim" in source
+
+
+def test_notebook_exposes_auto_levels_option():
+    source = _config_cells()[0]
+    assert 'Auto_Levels_EInk = False #@param {type:"boolean"}' in source
+    assert "auto_levels=Auto_Levels_EInk" in source
+
+
+def test_notebook_dry_run_branches_before_processing():
+    source = _config_cells()[0]
+    assert 'Dry_Run = False #@param {type:"boolean"}' in source
+    assert 'Strict_Chapters = False #@param {type:"boolean"}' in source
+    assert "strict_chapters=Strict_Chapters" in source
+    assert "if Dry_Run:\n    plan = pipeline.plan_batch(" in source
+    assert "else:\n    results = pipeline.process_directory(" in source
+
+
+def test_notebook_exposes_epub_size_guard():
+    source = _config_cells()[0]
+    assert 'Size_Guard_Mode = "auto" #@param ["auto", "compress", "warn", "off"]' in source
+    assert 'Max_EPUB_MB = 195 #@param {type:"number"}' in source
+    assert "size_guard_mode=Size_Guard_Mode" in source
+    assert "max_epub_mb=Max_EPUB_MB" in source
+
+
+def test_notebook_writes_batch_report_and_displays_path():
+    source = _config_cells()[0]
+    assert 'Write_Batch_Report = True #@param {type:"boolean"}' in source
+    assert "write_report=Write_Batch_Report" in source
+    assert "if pipeline.last_report_path:" in source

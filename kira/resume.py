@@ -14,9 +14,11 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Callable, Iterator, Optional
+from typing import Callable, Dict, Iterator, Optional
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
+
+from kira.report import REPORT_FILENAME
 
 
 MANIFEST_VERSION = 1
@@ -24,6 +26,18 @@ _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 _OUTPUT_SUFFIXES = {".epub", ".cbz", ".kfx"}
 _LOCK_STALE_SECONDS = 15 * 60
 _HELD_LOCKS = threading.local()
+_PROCESS_LOCKS: Dict[str, threading.RLock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+
+def _get_process_lock(lock_key: str) -> threading.RLock:
+    """Return a re-entrant in-process lock for a manifest lock path."""
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROCESS_LOCKS[lock_key] = lock
+        return lock
 
 
 class ResumeError(RuntimeError):
@@ -49,7 +63,8 @@ def input_fingerprint(path: Path, extra: Optional[Path] = None) -> dict:
         entries = [
             (p.relative_to(path).as_posix(), p)
             for p in sorted(path.rglob("*"), key=lambda item: item.as_posix())
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(path).parts)
+            if p.is_file() and p.name != REPORT_FILENAME
+            and not any(part.startswith(".") for part in p.relative_to(path).parts)
         ]
     if extra is not None:
         extra = Path(extra).resolve()
@@ -141,12 +156,13 @@ def validate_artifact(path: Path, expected_pages: Optional[int] = None) -> dict:
 class ResumeManifest:
     """Versioned JSON manifest stored beside outputs; unknown state fails closed."""
 
-    def __init__(self, output_dir: Path):
+    def __init__(self, output_dir: Path, *, create: bool = True):
         self.output_dir = Path(output_dir).resolve()
         self.state_dir = self.output_dir / ".kira"
         self.path = self.state_dir / "resume-manifest.json"
         self.lock_path = self.state_dir / "resume.lock"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
         self.data = self._load()
 
     def _load(self) -> dict:
@@ -188,61 +204,66 @@ class ResumeManifest:
     def locked(self) -> Iterator[None]:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock_key = str(self.lock_path.resolve())
-        held = getattr(_HELD_LOCKS, "paths", set())
-        if lock_key in held:
-            self.data = self._load()
-            yield
-            return
-        now = time.time()
-        if self.lock_path.exists():
+        process_lock = _get_process_lock(lock_key)
+        process_lock.acquire()
+        try:
+            held = getattr(_HELD_LOCKS, "paths", set())
+            if lock_key in held:
+                self.data = self._load()
+                yield
+                return
+            now = time.time()
+            if self.lock_path.exists():
+                try:
+                    stale = now - self.lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
+                except OSError:
+                    stale = False
+                if stale:
+                    # Stale recovery is conservative: rename the observed lock before retrying.
+                    stale_path = self.lock_path.with_name(f"resume.stale-{int(now)}.lock")
+                    try:
+                        os.replace(self.lock_path, stale_path)
+                    except OSError:
+                        pass
             try:
-                stale = now - self.lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
-            except OSError:
-                stale = False
-            if stale:
-                # Stale recovery is conservative: rename the observed lock before retrying.
-                stale_path = self.lock_path.with_name(f"resume.stale-{int(now)}.lock")
-                try:
-                    os.replace(self.lock_path, stale_path)
-                except OSError:
-                    pass
-        try:
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            raise ResumeError(f"Another Kira process owns {self.lock_path}; no output was changed") from exc
-        with os.fdopen(fd, "w", encoding="utf-8") as lock:
-            json.dump({"host": socket.gethostname(), "pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, lock)
-            lock.flush()
-            os.fsync(lock.fileno())
-        held = set(held)
-        held.add(lock_key)
-        _HELD_LOCKS.paths = held
-        heartbeat_stop = threading.Event()
-
-        def refresh_heartbeat() -> None:
-            while not heartbeat_stop.wait(30):
-                try:
-                    os.utime(self.lock_path, None)
-                except OSError:
-                    # The mounted Drive is best-effort; a failed refresh never changes output state.
-                    pass
-
-        heartbeat = threading.Thread(target=refresh_heartbeat, daemon=True)
-        heartbeat.start()
-        try:
-            # Reload after acquiring the lock so this instance cannot overwrite a newer snapshot.
-            self.data = self._load()
-            yield
-        finally:
-            heartbeat_stop.set()
-            heartbeat.join(timeout=1)
-            held = set(getattr(_HELD_LOCKS, "paths", set()))
-            held.discard(lock_key)
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError as exc:
+                raise ResumeError(f"Another Kira process owns {self.lock_path}; no output was changed") from exc
+            with os.fdopen(fd, "w", encoding="utf-8") as lock:
+                json.dump({"host": socket.gethostname(), "pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, lock)
+                lock.flush()
+                os.fsync(lock.fileno())
+            held = set(held)
+            held.add(lock_key)
             _HELD_LOCKS.paths = held
+            heartbeat_stop = threading.Event()
+
+            def refresh_heartbeat() -> None:
+                while not heartbeat_stop.wait(30):
+                    try:
+                        os.utime(self.lock_path, None)
+                    except OSError:
+                        # The mounted Drive is best-effort; a failed refresh never changes output state.
+                        pass
+
+            heartbeat = threading.Thread(target=refresh_heartbeat, daemon=True)
+            heartbeat.start()
             try:
-                self.lock_path.unlink()
-            except FileNotFoundError:
-                pass
+                # Reload after acquiring the lock so this instance cannot overwrite a newer snapshot.
+                self.data = self._load()
+                yield
+            finally:
+                heartbeat_stop.set()
+                heartbeat.join(timeout=1)
+                held = set(getattr(_HELD_LOCKS, "paths", set()))
+                held.discard(lock_key)
+                _HELD_LOCKS.paths = held
+                try:
+                    self.lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            process_lock.release()
 
     def set_batch(self, batch: dict) -> None:
         with self.locked():
@@ -260,6 +281,25 @@ class ResumeManifest:
     def get_item(self, item_id: str) -> Optional[dict]:
         return self.data["items"].get(item_id)
 
+    def can_skip(self, label: str, source_fingerprint: dict, config_fingerprint: str) -> bool:
+        """Preview a completed unit without mutating or locking the manifest."""
+        record = self.get_item(self.unit_id(label))
+        if not record or record.get("status") not in {"completed", "completed_fallback"}:
+            return False
+        if record.get("input") != source_fingerprint or record.get("config") != config_fingerprint:
+            return False
+        artifacts = record.get("artifacts") or []
+        if not artifacts:
+            return False
+        try:
+            for artifact in artifacts:
+                actual = validate_artifact(Path(artifact["path"]), artifact.get("pages"))
+                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                    return False
+        except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+            return False
+        return True
+
     def save_item(self, item_id: str, record: dict) -> None:
         self.data["items"][item_id] = record
         self._write()
@@ -273,6 +313,71 @@ class ResumeManifest:
     @staticmethod
     def unit_id(label: str) -> str:
         return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+    def _reuse_checkpoint(
+        self, item_id: str, label: str, source_fingerprint: dict, config_fingerprint: str,
+    ) -> Optional[dict]:
+        """Resolve existing publication state while the manifest lock is held."""
+        old = self.get_item(item_id)
+        if old and old.get("status") in {"completed", "completed_fallback"}:
+            if old.get("input") == source_fingerprint and old.get("config") == config_fingerprint:
+                existing_artifacts = [
+                    Path(artifact["path"])
+                    for artifact in old.get("artifacts", [])
+                    if Path(artifact.get("path", "")).exists()
+                ]
+                if existing_artifacts:
+                    try:
+                        for artifact in old.get("artifacts", []):
+                            path = Path(artifact["path"])
+                            actual = validate_artifact(path, artifact.get("pages"))
+                            if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                                raise ResumeError(f"Recorded output changed: {path}")
+                    except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+                        # A corrupt or changed completed artifact is a conflict, never an overwrite.
+                        raise ResumeError(f"Completed output for {label} is invalid or changed; preserving it")
+                    for artifact in old.get("artifacts", []):
+                        path = Path(artifact["path"])
+                        if not path.exists():
+                            raise ResumeError(f"Completed output set is incomplete; preserving remaining files: {label}")
+                    result = old["result"].copy()
+                    result["resume_state"] = "skipped"
+                    result["status"] = "fallback" if old.get("fallback") else "ok"
+                    return result
+                # All outputs were removed: it is safe to recompute this unit.
+            else:
+                raise ResumeError(f"Input or configuration changed for existing output {label}; preserving it")
+
+        if old and old.get("status") == "publishing":
+            if old.get("input") != source_fingerprint or old.get("config") != config_fingerprint:
+                raise ResumeError(f"Input or configuration changed during publication for {label}; preserving outputs")
+            intended = old.get("artifacts", [])
+            existing_targets = [Path(item["path"]) for item in intended if Path(item["path"]).exists()]
+            # A previous publish can be completed after a crash only when every published file matches.
+            if intended and all(Path(item["path"]).is_file() for item in intended):
+                try:
+                    for item in intended:
+                        current = validate_artifact(Path(item["path"]), item.get("pages"))
+                        if current["sha256"] != item["sha256"]:
+                            raise ResumeError("published artifact differs")
+                    old["status"] = "completed_fallback" if old.get("fallback") else "completed"
+                    old["updated"] = datetime.now(timezone.utc).isoformat()
+                    self.save_item(item_id, old)
+                    result = old["result"].copy()
+                    result["resume_state"] = "resumed"
+                    result["status"] = "fallback" if old.get("fallback") else "ok"
+                    return result
+                except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
+                    pass
+            if existing_targets:
+                raise ResumeError(f"Interrupted publication for {label} left ambiguous output(s); preserving them")
+
+        # Existing target names from any prior/unknown record are never overwritten.
+        if old:
+            for artifact in old.get("artifacts", []):
+                if Path(artifact.get("path", "")).exists():
+                    raise ResumeError(f"Existing output for {label} is not reusable; preserving it")
+        return None
 
     def process_unit(
         self,
@@ -288,65 +393,9 @@ class ResumeManifest:
     ) -> dict:
         """Run one item through staging, validation and no-clobber publication."""
         with self.locked():
-            old = self.get_item(item_id)
-            if old and old.get("status") in {"completed", "completed_fallback"}:
-                if old.get("input") == source_fingerprint and old.get("config") == config_fingerprint:
-                    existing_artifacts = [
-                        Path(artifact["path"])
-                        for artifact in old.get("artifacts", [])
-                        if Path(artifact.get("path", "")).exists()
-                    ]
-                    if existing_artifacts:
-                        try:
-                            for artifact in old.get("artifacts", []):
-                                path = Path(artifact["path"])
-                                actual = validate_artifact(path, artifact.get("pages"))
-                                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
-                                    raise ResumeError(f"Recorded output changed: {path}")
-                        except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
-                            # A corrupt or changed completed artifact is a conflict, never an overwrite.
-                            raise ResumeError(f"Completed output for {label} is invalid or changed; preserving it")
-                        for artifact in old.get("artifacts", []):
-                            path = Path(artifact["path"])
-                            if not path.exists():
-                                raise ResumeError(f"Completed output set is incomplete; preserving remaining files: {label}")
-                        result = old["result"].copy()
-                        result["resume_state"] = "skipped"
-                        result["status"] = "fallback" if old.get("fallback") else "ok"
-                        return result
-                    # All outputs were removed: it is safe to recompute this unit.
-                else:
-                    raise ResumeError(f"Input or configuration changed for existing output {label}; preserving it")
-
-            if old and old.get("status") == "publishing":
-                if old.get("input") != source_fingerprint or old.get("config") != config_fingerprint:
-                    raise ResumeError(f"Input or configuration changed during publication for {label}; preserving outputs")
-                intended = old.get("artifacts", [])
-                existing_targets = [Path(item["path"]) for item in intended if Path(item["path"]).exists()]
-                # A previous publish can be completed after a crash only when every published file matches.
-                if intended and all(Path(item["path"]).is_file() for item in intended):
-                    try:
-                        for item in intended:
-                            current = validate_artifact(Path(item["path"]), item.get("pages"))
-                            if current["sha256"] != item["sha256"]:
-                                raise ResumeError("published artifact differs")
-                        old["status"] = "completed_fallback" if old.get("fallback") else "completed"
-                        old["updated"] = datetime.now(timezone.utc).isoformat()
-                        self.save_item(item_id, old)
-                        result = old["result"].copy()
-                        result["resume_state"] = "resumed"
-                        result["status"] = "fallback" if old.get("fallback") else "ok"
-                        return result
-                    except (KeyError, OSError, ResumeError, zipfile.BadZipFile):
-                        pass
-                if existing_targets:
-                    raise ResumeError(f"Interrupted publication for {label} left ambiguous output(s); preserving them")
-
-            # Existing target names from any prior/unknown record are never overwritten.
-            if old:
-                for artifact in old.get("artifacts", []):
-                    if Path(artifact.get("path", "")).exists():
-                        raise ResumeError(f"Existing output for {label} is not reusable; preserving it")
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            if reused is not None:
+                return reused
 
             record = {
                 "label": label,
@@ -360,44 +409,73 @@ class ResumeManifest:
             self.save_item(item_id, record)
             if interrupt_hook:
                 interrupt_hook("after_running")
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            result = process(stage_dir)
-            if interrupt_hook:
-                interrupt_hook("after_processing")
 
-            candidates = [
-                path for path in stage_dir.rglob("*")
-                if path.is_file() and path.suffix.lower() in _OUTPUT_SUFFIXES
+        # Execute extraction/upscale/conversion outside the manifest lock so sibling
+        # volumes can process in parallel while checkpointing safely.
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        result = process(stage_dir)
+        if interrupt_hook:
+            interrupt_hook("after_processing")
+
+        candidates = [
+            path for path in stage_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in _OUTPUT_SUFFIXES
+        ]
+        if not candidates:
+            raise ResumeError(f"Processing {label} produced no final artifacts")
+        primary_path = Path(str(result["output"])).resolve()
+        staged_paths = {path.resolve() for path in candidates}
+        if primary_path not in staged_paths:
+            raise ResumeError(f"Pipeline primary output was not found in staging: {primary_path}")
+
+        parts = result.get("output_parts") or []
+        part_pages = {Path(part["output"]).resolve(): int(part["pages"]) for part in parts}
+        primary_pages = part_pages or {primary_path: int(result.get("pages", 0))}
+        if primary_path not in primary_pages or not primary_pages.keys() <= staged_paths:
+            raise ResumeError(f"An EPUB part was not found in staging for {label}")
+        primary_order = {path: index for index, path in enumerate(primary_pages)}
+        sorted_candidates = sorted(
+            candidates,
+            key=lambda path: (primary_order.get(path.resolve(), len(primary_order)), path.relative_to(stage_dir).as_posix()),
+        )
+        artifacts = []
+        published_paths = {}
+        for candidate in sorted_candidates:
+            resolved = candidate.resolve()
+            pages = primary_pages.get(resolved)
+            metadata = validate_artifact(candidate, pages)
+            relative = candidate.relative_to(stage_dir)
+            target = self.output_dir / relative
+            published_paths[resolved] = str(target)
+            artifacts.append({
+                "path": str(target),
+                "size": metadata["size"],
+                "sha256": metadata["sha256"],
+                "format": metadata["format"],
+                "kind": "primary" if resolved in primary_pages else "auxiliary",
+                "pages": pages,
+            })
+        final_primary = published_paths[primary_path]
+        published_result = {**result, "output": final_primary}
+        if parts:
+            published_result["output_parts"] = [
+                {**part, "output": published_paths[Path(part["output"]).resolve()]} for part in parts
             ]
-            if not candidates:
-                raise ResumeError(f"Processing {label} produced no final artifacts")
-            primary_path = Path(str(result["output"])).resolve()
-            if primary_path not in [path.resolve() for path in candidates]:
-                raise ResumeError(f"Pipeline primary output was not found in staging: {primary_path}")
+        effective_format = Path(final_primary).suffix.lower().lstrip(".").upper()
+        requested_format = str(result.get("requested_format", effective_format)).upper()
+        is_fallback = effective_format != requested_format
+        if requested_format in {"AZW3", "MOBI"}:
+            requested_format = "EPUB"
+            is_fallback = effective_format != "EPUB"
+        if requested_format in {"EPUB", "KFX"} and effective_format == "CBZ":
+            is_fallback = True
 
-            artifacts = []
-            for candidate in sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix()):
-                pages = int(result.get("pages", 0)) if candidate.resolve() == primary_path else None
-                metadata = validate_artifact(candidate, pages)
-                relative = candidate.relative_to(stage_dir)
-                target = self.output_dir / relative
-                artifacts.append({
-                    "path": str(target),
-                    "size": metadata["size"],
-                    "sha256": metadata["sha256"],
-                    "format": metadata["format"],
-                    "kind": "primary" if candidate.resolve() == primary_path else "auxiliary",
-                    "pages": pages,
-                })
-            final_primary = next(item for item in artifacts if item["kind"] == "primary")
-            effective_format = Path(final_primary["path"]).suffix.lower().lstrip(".").upper()
-            requested_format = str(result.get("requested_format", effective_format)).upper()
-            is_fallback = effective_format != requested_format
-            if requested_format in {"AZW3", "MOBI"}:
-                requested_format = "EPUB"
-                is_fallback = effective_format != "EPUB"
-            if requested_format in {"EPUB", "KFX"} and effective_format == "CBZ":
-                is_fallback = True
+        with self.locked():
+            # Another execution may have published this unit while conversion ran.
+            reused = self._reuse_checkpoint(item_id, label, source_fingerprint, config_fingerprint)
+            if reused is not None:
+                return reused
+
             record.update({
                 "status": "publishing",
                 "artifacts": artifacts,
@@ -405,13 +483,13 @@ class ResumeManifest:
                 "effective_format": effective_format,
                 "fallback": is_fallback,
                 "updated": datetime.now(timezone.utc).isoformat(),
-                "result": {**result, "output": final_primary["path"]},
+                "result": published_result,
             })
             self.save_item(item_id, record)
             if interrupt_hook:
                 interrupt_hook("after_manifest_publishing")
 
-            for candidate, artifact in zip(sorted(candidates, key=lambda p: p.relative_to(stage_dir).as_posix()), artifacts):
+            for candidate, artifact in zip(sorted_candidates, artifacts):
                 target = Path(artifact["path"])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():

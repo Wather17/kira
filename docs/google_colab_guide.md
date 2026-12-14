@@ -11,8 +11,14 @@ O Kira suporta **três formas flexíveis** de utilização com o Google Colab:
 Esta é a forma mais prática e rápida. Você não precisa abrir nenhum navegador:
 
 ```bash
+# Padrão: GPU NVIDIA L4 (24 GB VRAM, Colab Pro / Compute Units)
+kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs"
+
+# Tier gratuito do Colab: selecione explicitamente a GPU T4 (16 GB VRAM)
 kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 ```
+
+> **Nota sobre GPU padrão (`L4`)**: `kira colab-run` usa `--gpu L4` por padrão para aproveitar 24 GB de VRAM e melhor throughput. A L4 consome Compute Units em contas Colab Pro; no plano gratuito, informe `--gpu T4`. Durante o upscaling, o Kira detecta o perfil da GPU em runtime (`A100`, `L4`, `T4`, GPU < 12 GB ou `CPU`), monitora VRAM/RAM/disco e executa recuperação automática de `CUDA OutOfMemoryError` reduzindo temporariamente o `tile` antes de recorrer ao fallback Lanczos.
 
 ### O que acontece nos bastidores:
 1. O Kira provisiona uma sessão remota no Google Colab com a GPU selecionada.
@@ -30,7 +36,7 @@ Se você preferir uma interface visual em células interativas:
 
 1. Abra o arquivo [`Kira_Manga_Pipeline.ipynb`](file:///home/henrique/projetos/kira/Kira_Manga_Pipeline.ipynb) no [Google Colab Web](https://colab.research.google.com).
 2. Selecione o ambiente de execução com GPU:
-   - Menu: **Ambiente de Execução** ➔ **Alterar tipo de ambiente de execução** ➔ **T4 GPU**.
+   - Menu: **Ambiente de Execução** ➔ **Alterar tipo de ambiente de execução** ➔ **L4 GPU** (recomendado no Colab Pro / Compute Units) ou **T4 GPU** (tier gratuito).
 3. Execute as células sequencialmente:
    - **Célula 1**: Montagem do Google Drive (`drive.mount('/content/drive')`).
    - **Célula 2**: Bootstrap único do Kira, dependências, ferramentas de arquivo e KCC. A célula valida o checkout, as dependências, o import do pipeline e a versão do KCC antes de concluir.
@@ -54,6 +60,25 @@ Para pacotes `.zip` de capítulos ou pastas com capítulos soltos, a seção **C
 - `Auto_Merge_Mode`: `official` (padrão; usa `Volume_Mapping_File`, catálogo local, Wikipédia e MangaDex, falhando explicitamente caso 0 volumes sejam gerados sem fallback), `chunks` (blocos fixos de `Chapters_Per_Volume`, recomendado para obras grandes sem divisão oficial pelo limite de 200 MB do Send to Kindle), `off_chapters` (1 livro por capítulo) e `off_single` (concatena todos os capítulos em 1 livro único).
 - `Chapters_Per_Volume`, `Allow_Estimated_Fallback` e `Volume_Mapping_File`: permitem controlar blocos fixos, estimativa por metadados ou arquivo JSON/YAML no Drive.
 - Se qualquer item falhar (inclusive falha de auto-merge com 0 volumes), a célula interrompe com `RuntimeError` listando os erros em vez de reportar sucesso.
+
+`Smart_Upscale_Min_Dim = 2000` pula o upscale em páginas com resolução suficiente. Em páginas duplas, compara a altura. Use `0` para forçar o upscale em todas as páginas. As opções equivalentes são `kira process --smart-upscale-min-dim` e `kira colab-run --smart-upscale-min-dim`.
+
+Use `Auto_Levels_EInk = True` para limpar scans antigos ou amarelados. Com `Grayscale_EInk` desligado, páginas com saturação alta mantêm a cor. Equivale a `--auto-levels` em `kira process` e `kira colab-run`.
+
+Marque `Dry_Run` para visualizar itens, mapeamento, avisos de capítulos e a ação de retomada antes do upscale. `Strict_Chapters` transforma lacunas na faixa local ou capítulos órfãos em falha de agrupamento. No terminal, passe `--dry-run` e `--strict-chapters` para `kira colab-run`.
+
+`Size_Guard_Mode` e `Max_EPUB_MB` controlam a saída EPUB. Por padrão, o Kira mantém cada arquivo em até 195 MB quando possível e guarda todas as partes no manifesto de retomada e no ZIP do lote.
+
+Com `Write_Batch_Report = True`, a célula grava `batch_report.md` na pasta de saída do Drive e mostra o caminho. O relatório registra resultados, avisos e falhas antes de você encerrar a sessão. Para desativá-lo pela CLI remota, use `kira colab-run --no-report`.
+
+Na seção **Paralelismo de Volumes e Governador de VRAM** da célula de configuração (e nas flags equivalentes de `kira process` / `kira colab-run`):
+- `Parallel_Volumes = "auto"` e `GPU_Concurrency = "auto"` detectam a GPU do runtime automaticamente:
+  - **T4 (16 GB)**: `2` volumes em paralelo / `1` slot GPU (overlap GPU×CPU puro — enquanto o Volume 1 converte no KCC/Canvas/CBZ na CPU, o Volume 2 já inicia o upscale na GPU).
+  - **L4 (24 GB)**: `2` volumes em paralelo / `2` slots GPU com instâncias isoladas de `RealESRGANer` + overlap GPU×CPU.
+  - **A100 (40–80 GB)**: `3` volumes em paralelo / `2` slots GPU + overlap GPU×CPU.
+  - **GPU < 12 GB ou CPU**: `1` volume / `1` slot (sequencial seguro).
+- `Adaptive_VRAM_Governor = True` com `VRAM_High_Watermark_Pct = 80` e `VRAM_Low_Watermark_Pct = 60` monitora VRAM, RAM e espaço livre em disco: sob pressão (ou evento de `CUDA OOM`), reduz a concorrência até `1` (sem deadlock) e retoma gradualmente apenas abaixo do limiar baixo após cooldown.
+- `Resume_Progress` e `Create_Batch_Zip` são totalmente compatíveis com execução paralela de volumes: o manifesto usa trava em processo para serializar apenas leitura/commit curto por volume e gera o ZIP final somente depois que todos os volumes terminam. O diretório temporário de cada volume é limpo imediatamente ao concluir no `finally`.
 
 ---
 
@@ -99,5 +124,5 @@ Meu Drive/
 ---
 
 ## 💰 Dicas para Economia de Recursos
-- Sempre utilize a flag padrão `--auto-stop` no `kira colab-run` para garantir que a VM seja desligada assim que o último volume for convertido.
+- Com `--auto-stop` (padrão), `kira colab-run` solicita o desligamento ao terminar. Caso o Colab recuse o comando, a CLI mostra o erro da tentativa e retorna um código diferente de zero, mesmo quando os livros já foram gerados.
 - Se estiver processando uma coleção muito grande (+1.000 páginas), a GPU **L4** ou **A100** oferece até 3x mais velocidade na passagem dos modelos neurais.

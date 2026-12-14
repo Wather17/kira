@@ -4,12 +4,14 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 import cv2
 import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
+from kira.preprocess import apply_auto_levels
+from kira.resources import AdaptiveResourceGovernor
 from kira.utils import natural_sort_filenames, suppress_stdout_stderr
 
 try:
@@ -45,6 +47,49 @@ MODEL_URLS = {
 }
 
 
+_WEIGHTS_DOWNLOAD_LOCK = threading.Lock()
+MIN_OOM_TILE = 128
+DEFAULT_SMART_UPSCALE_MIN_DIM = 2000
+
+
+def normalize_smart_upscale_min_dim(value: Optional[int]) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("smart_upscale_min_dim must be a non-negative integer or None.")
+    return value
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if exc indicates a CUDA out-of-memory failure."""
+    if torch is not None:
+        cuda_oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+        if isinstance(cuda_oom_cls, type) and issubclass(cuda_oom_cls, BaseException):
+            if isinstance(exc, cuda_oom_cls):
+                return True
+    if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+        return True
+    return False
+
+
+def _clear_cuda_cache() -> None:
+    """Release cached CUDA memory when PyTorch CUDA is available."""
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _next_oom_tile(current_tile: int) -> int:
+    """Halve the current tile size for OOM recovery, bounded below by MIN_OOM_TILE."""
+    if current_tile <= 0:
+        return 256
+    return max(MIN_OOM_TILE, current_tile // 2)
+
+
 class MangaUpscaler:
     """Real-ESRGAN upscaler engine optimized for Manga line-art and e-ink displays."""
 
@@ -62,6 +107,9 @@ class MangaUpscaler:
         weights_dir: Optional[Union[str, Path]] = None,
         verbose: bool = False,
         workers: int = 2,
+        governor: Optional[AdaptiveResourceGovernor] = None,
+        smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
+        auto_levels: bool = False,
     ):
         if model_name not in MODEL_URLS:
             default_model = "RealESRGAN_x4plus_anime_6B"
@@ -73,7 +121,10 @@ class MangaUpscaler:
         self.tile_pad = tile_pad
         self.pre_pad = pre_pad
         self.grayscale = grayscale
+        self.auto_levels = auto_levels
         self.max_dimension = max_dimension
+        self.smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
+        self.last_batch_stats = {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
         self.verbose = verbose
         self.workers = max(1, int(workers))
 
@@ -101,37 +152,69 @@ class MangaUpscaler:
         self.weights_path = self.weights_dir / f"{self.model_name}.pth"
 
         self.upscaler = None
+        self.governor = governor
         self._enhance_lock = threading.Lock()
+
+    def create_isolated_upscaler(
+        self,
+        governor: Optional[AdaptiveResourceGovernor] = None,
+        tile: Optional[int] = None,
+    ) -> "MangaUpscaler":
+        """Create an independent MangaUpscaler instance sharing weights and governor."""
+        shared_governor = governor if governor is not None else self.governor
+        clone = MangaUpscaler(
+            model_name=self.model_name,
+            scale=self.scale,
+            tile=self.tile if tile is None else tile,
+            tile_pad=self.tile_pad,
+            pre_pad=self.pre_pad,
+            half=self.half,
+            device=self.device_str,
+            grayscale=self.grayscale,
+            auto_levels=self.auto_levels,
+            max_dimension=self.max_dimension,
+            weights_dir=self.weights_dir,
+            verbose=self.verbose,
+            workers=self.workers,
+            governor=shared_governor,
+            smart_upscale_min_dim=self.smart_upscale_min_dim,
+        )
+        clone.weights_path = self.weights_path
+        return clone
 
     def download_weights_if_needed(self) -> Path:
         """Download Real-ESRGAN model weights if not present locally."""
         if self.weights_path.exists():
             return self.weights_path
 
-        self.weights_dir.mkdir(parents=True, exist_ok=True)
-        url = MODEL_URLS[self.model_name]['url']
-        print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
+        with _WEIGHTS_DOWNLOAD_LOCK:
+            if self.weights_path.exists():
+                return self.weights_path
 
-        def _progress(count, block_size, total_size):
-            if total_size > 0:
-                percent = min(100, count * block_size * 100 // total_size)
-                sys.stdout.write(f"\rDownloading weights: {percent}%")
-                sys.stdout.flush()
+            self.weights_dir.mkdir(parents=True, exist_ok=True)
+            url = MODEL_URLS[self.model_name]['url']
+            print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
 
-        with tempfile.NamedTemporaryFile(
-            dir=self.weights_dir, prefix=f".{self.model_name}.", suffix=".tmp", delete=False
-        ) as temporary:
-            partial = Path(temporary.name)
-        try:
-            urllib.request.urlretrieve(url, partial, _progress)
-            if partial.stat().st_size == 0:
-                raise OSError(f"Download returned empty weights for {self.model_name}")
-            os.replace(partial, self.weights_path)
-        finally:
-            partial.unlink(missing_ok=True)
+            def _progress(count, block_size, total_size):
+                if total_size > 0:
+                    percent = min(100, count * block_size * 100 // total_size)
+                    sys.stdout.write(f"\rDownloading weights: {percent}%")
+                    sys.stdout.flush()
 
-        print("\n[Kira] Weights download complete!")
-        return self.weights_path
+            with tempfile.NamedTemporaryFile(
+                dir=self.weights_dir, prefix=f".{self.model_name}.", suffix=".tmp", delete=False
+            ) as temporary:
+                partial = Path(temporary.name)
+            try:
+                urllib.request.urlretrieve(url, partial, _progress)
+                if partial.stat().st_size == 0:
+                    raise OSError(f"Download returned empty weights for {self.model_name}")
+                os.replace(partial, self.weights_path)
+            finally:
+                partial.unlink(missing_ok=True)
+
+            print("\n[Kira] Weights download complete!")
+            return self.weights_path
 
     def _load_model(self):
         """Initialize Real-ESRGAN model architecture."""
@@ -180,34 +263,101 @@ class MangaUpscaler:
         """Fallback loader directly using torch for inference if basicsr dependencies fail."""
         self.upscaler = "FALLBACK"
 
-    def upscale_image(self, input_path: Union[str, Path], output_path: Union[str, Path]) -> Path:
-        """Upscale a single image file and write to output_path."""
-        input_path = Path(input_path)
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
+    def _enhance_with_oom_recovery(self, img: np.ndarray, page_name: str) -> np.ndarray:
+        """Execute Real-ESRGAN enhance serialized by instance lock with CUDA OOM retry."""
+        max_oom_retries = 2
         with self._enhance_lock:
-            self._load_model()
+            has_model_tile = hasattr(self.upscaler, "tile")
+            original_self_tile = self.tile
+            original_model_tile = getattr(self.upscaler, "tile", self.tile)
+            current_tile = original_model_tile if has_model_tile else original_self_tile
+            try:
+                for attempt in range(max_oom_retries + 1):
+                    try:
+                        with suppress_stdout_stderr(enabled=not self.verbose):
+                            output, _ = self.upscaler.enhance(img, outscale=self.scale)
+                        return output
+                    except Exception as ex:
+                        if not _is_cuda_oom(ex):
+                            print(
+                                f"[Kira Warning] Real-ESRGAN enhance failed for {page_name}: {ex}. Using Lanczos."
+                            )
+                            break
+
+                        if self.governor is not None:
+                            self.governor.report_oom()
+                        _clear_cuda_cache()
+
+                        if attempt >= max_oom_retries:
+                            print(
+                                f"[Kira Warning] Real-ESRGAN CUDA OOM persisted for {page_name} "
+                                f"after {max_oom_retries} tile reductions ({ex}). Using Lanczos."
+                            )
+                            break
+
+                        next_tile = _next_oom_tile(current_tile)
+                        print(
+                            f"[Kira Warning] CUDA OOM on {page_name} (tile={current_tile}); "
+                            f"retrying with tile={next_tile} (attempt {attempt + 1}/{max_oom_retries})."
+                        )
+                        current_tile = next_tile
+                        self.tile = next_tile
+                        if has_model_tile:
+                            self.upscaler.tile = next_tile
+            finally:
+                self.tile = original_self_tile
+                if has_model_tile:
+                    self.upscaler.tile = original_model_tile
+
+        h, w = img.shape[:2]
+        return cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+
+    def _smart_skip(self, width: int, height: int) -> bool:
+        effective_dim = height if width > height * 1.2 else max(width, height)
+        return self.smart_upscale_min_dim > 0 and effective_dim >= self.smart_upscale_min_dim
+
+    def _needs_model(self, path: Path) -> bool:
+        if not self.smart_upscale_min_dim:
+            return True
+        try:
+            with Image.open(path) as image:
+                width, height = image.size
+                if image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                return not self._smart_skip(width, height)
+        except (OSError, ValueError):
+            # OpenCV can still decode some images Pillow cannot identify.
+            return False
+
+    def upscale_image(self, input_path: Union[str, Path], output_path: Union[str, Path]) -> Path:
+        """Process one page and return its output path."""
+        path, _ = self._upscale_page(Path(input_path), Path(output_path))
+        return path
+
+    def _upscale_page(self, input_path: Path, output_path: Path) -> Tuple[Path, bool]:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Read image using OpenCV
         img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
         if img is None:
             # Try PIL fallback for webp or unusual formats
-            pil_img = Image.open(input_path).convert('RGB')
-            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            with Image.open(input_path) as pil_img:
+                img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-        if self.upscaler == "FALLBACK":
-            # Simple high-quality Lanczos upscale as fallback when GPU / realesrgan fails
-            h, w = img.shape[:2]
-            output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+        height, width = img.shape[:2]
+        skipped = self._smart_skip(width, height)
+        if skipped:
+            output = img
         else:
-            try:
-                with self._enhance_lock, suppress_stdout_stderr(enabled=not self.verbose):
-                    output, _ = self.upscaler.enhance(img, outscale=self.scale)
-            except Exception as ex:
-                print(f"[Kira Warning] Real-ESRGAN enhance failed for {input_path.name}: {ex}. Using Lanczos.")
-                h, w = img.shape[:2]
-                output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
+            if self.upscaler is None:
+                with self._enhance_lock:
+                    self._load_model()
+            if self.upscaler == "FALLBACK":
+                output = cv2.resize(
+                    img, (width * self.scale, height * self.scale), interpolation=cv2.INTER_LANCZOS4
+                )
+            else:
+                output = self._enhance_with_oom_recovery(img, input_path.name)
 
         # Convert to grayscale if requested (ideal for Kindle e-ink screens)
         if self.grayscale:
@@ -223,28 +373,32 @@ class MangaUpscaler:
                 new_w, new_h = int(w * ratio), int(h * ratio)
                 output = cv2.resize(output, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
+        if self.auto_levels:
+            output = apply_auto_levels(output)
+
         if output_path.suffix.lower() in ('.jpg', '.jpeg'):
             written = cv2.imwrite(str(output_path), output, [cv2.IMWRITE_JPEG_QUALITY, 95])
         else:
             written = cv2.imwrite(str(output_path), output)
         if not written:
             raise OSError(f"Failed to write upscaled image to {output_path}")
-        return output_path
+        return output_path, skipped
 
 
     def upscale_batch(self, image_paths: List[Path], output_dir: Union[str, Path]) -> List[Path]:
         """Upscale a batch of image files with progress bar and optional multithreaded concurrency."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        self.last_batch_stats = {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
         if not image_paths:
             return []
 
-        # Pre-load model once before threads start
-        with self._enhance_lock:
-            self._load_model()
+        if self.upscaler is None and any(self._needs_model(path) for path in image_paths):
+            with self._enhance_lock:
+                self._load_model()
 
         print(f"[Kira] Processing {len(image_paths)} pages using {self.model_name} (Device: {self.device_str}, FP16: {self.half}, Workers: {self.workers})...")
-        results: List[Optional[Path]] = [None] * len(image_paths)
+        results: List[Optional[Tuple[Path, bool]]] = [None] * len(image_paths)
 
         names = [path.name for path in image_paths]
         if len({name.casefold() for name in names}) != len(names) or names != natural_sort_filenames(names):
@@ -259,18 +413,25 @@ class MangaUpscaler:
         if self.workers <= 1:
             for idx, img_path in enumerate(tqdm(image_paths, desc="Upscaling Manga Pages", unit="page")):
                 out_file = destinations[idx]
-                results[idx] = self.upscale_image(img_path, out_file)
+                results[idx] = self._upscale_page(img_path, out_file)
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             with tqdm(total=len(image_paths), desc="Upscaling Manga Pages (Concurrent)", unit="page") as pbar:
                 with ThreadPoolExecutor(max_workers=self.workers) as executor:
                     futures = {
-                        executor.submit(self.upscale_image, path, destinations[i]): i
+                        executor.submit(self._upscale_page, path, destinations[i]): i
                         for i, path in enumerate(image_paths)
                     }
                     for future in as_completed(futures):
                         results[futures[future]] = future.result()
                         pbar.update(1)
 
-        return [r for r in results if r is not None]
+        # Workers return their own skip decision. Only the batch caller aggregates it.
+        completed = [result for result in results if result is not None]
+        skipped = sum(was_skipped for _, was_skipped in completed)
+        upscaled = len(completed) - skipped
+        self.last_batch_stats = {"ai_upscaled_pages": upscaled, "smart_skipped_pages": skipped}
+        print(f"[Kira] Upscale summary: {upscaled} upscaled, {skipped} skipped "
+              f"(threshold: {self.smart_upscale_min_dim}px)")
+        return [path for path, _ in completed]

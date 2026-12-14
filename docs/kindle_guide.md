@@ -88,6 +88,8 @@ O formato padrão gerado pelo Kira é o **`.epub`**. A Amazon descontinuou o for
 
 ---
 
+O Send to Kindle para Web recebe arquivos de até 200 MB. A guarda do Kira usa um orçamento padrão de 195 MB decimais e tenta reduzir os JPEGs em três passos de qualidade (90, 82 e 75). Se necessário, gera EPUBs numerados em ordem de leitura. Envie cada parte separadamente. Se uma única página com os recursos do livro já superar o limite, o Kira preserva o EPUB e mostra um aviso. [Documentação do Send to Kindle](https://digprjsurvey.amazon.co.uk/csad/help/node/G5WYD9SAF7PGXRNA)
+
 ### Método 2: Transferência via Cabo USB (Sem Internet)
 Se você preferir transferir arquivos offline sem usar a nuvem da Amazon:
 
@@ -116,4 +118,5 @@ Os arquivos gerados pelo Kira incluem capas comerciais em alta resolução prepa
 
 - **Leitura Oriental (Right-to-Left)**: Todos os volumes gerados pelo Kira abrem nativamente no sentido oriental de leitura de mangás (passar a página para a esquerda avança a história).
 - **Tratamento de Páginas Duplas**: Páginas duplas de ação (*double spreads*) são automaticamente detectadas e adaptadas para exibição nítida na orientação paisagem ou divididas perfeitamente para leitura contínua.
+- **Auto-Levels**. Em scans antigos, `--auto-levels` clareia o fundo e escurece o nanquim. Com o modo cinza desligado, o filtro preserva páginas coloridas. Páginas quase uniformes mantêm os níveis de entrada.
 - **Ajuste de Gama (Contraste e-Ink)**: Telas de tinta eletrônica podem clarear traços sutis de nanquim. Você pode usar a flag `--gamma 1.1` para escurecer traços finos e acentuar sombras.

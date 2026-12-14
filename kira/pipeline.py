@@ -1,22 +1,33 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import inspect
 import os
+import queue
 import re
 import shutil
 import tempfile
+import threading
 import time
 import hashlib
 import importlib.metadata
 import json
 import zipfile
-from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 
 from kira.canvas import CanvasConfig
 from kira.converter import KindleConverter
 from kira.extractor import MangaExtractor
-from kira.upscaler import MangaUpscaler
+from kira.report import write_batch_report
+from kira.resources import (
+    AdaptiveResourceGovernor,
+    GovernorConfig,
+    GpuProfile,
+    detect_gpu_profile,
+)
+from kira.size_guard import BYTES_PER_MB, DEFAULT_MAX_EPUB_MB, SizeGuardConfig, enforce_epub_size_limit
+from kira.upscaler import DEFAULT_SMART_UPSCALE_MIN_DIM, MangaUpscaler
 from kira.utils import (
     SUPPORTED_ARCHIVE_EXTS,
     get_image_files,
@@ -27,6 +38,91 @@ from kira.utils import (
 )
 
 VALID_AUTO_MERGE_MODES = ("official", "chunks", "off_chapters", "off_single")
+
+
+def parse_concurrency_option(value: Union[int, str], option_name: str) -> Union[int, str]:
+    """Validate and normalize a concurrency setting ('auto' or integer >= 1)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{option_name} must be 'auto' or an integer >= 1, got {value!r}.")
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError(f"{option_name} must be 'auto' or an integer >= 1, got {value!r}.")
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "auto":
+            return "auto"
+        try:
+            parsed = int(normalized)
+        except ValueError as exc:
+            raise ValueError(
+                f"{option_name} must be 'auto' or an integer >= 1, got {value!r}."
+            ) from exc
+        if parsed < 1:
+            raise ValueError(f"{option_name} must be 'auto' or an integer >= 1, got {value!r}.")
+        return parsed
+    raise ValueError(f"{option_name} must be 'auto' or an integer >= 1, got {value!r}.")
+
+
+class _UpscalerPool:
+    """Thread-safe lazy pool of isolated MangaUpscaler instances for concurrent GPU slots."""
+
+    def __init__(self, upscaler_getter: Callable[[], MangaUpscaler], max_size: int) -> None:
+        self._upscaler_getter = upscaler_getter
+        self._max_size = max(1, int(max_size))
+        self._queue: "queue.Queue[MangaUpscaler]" = queue.Queue(maxsize=self._max_size)
+        self._lock = threading.Lock()
+        self._created = 0
+        self._bound_base_id: Optional[int] = None
+
+    def _reset_if_base_replaced(self, base: MangaUpscaler) -> None:
+        base_id = id(base)
+        if self._bound_base_id != base_id:
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._created = 0
+            self._bound_base_id = base_id
+
+    @contextmanager
+    def acquire(
+        self, governor: Optional[AdaptiveResourceGovernor] = None
+    ) -> Iterator[MangaUpscaler]:
+        base = self._upscaler_getter()
+        with self._lock:
+            self._reset_if_base_replaced(base)
+
+        instance: Optional[MangaUpscaler] = None
+        try:
+            instance = self._queue.get_nowait()
+        except queue.Empty:
+            with self._lock:
+                self._reset_if_base_replaced(base)
+                if self._created == 0:
+                    self._created = 1
+                    instance = base
+                elif self._created < self._max_size:
+                    created = base.create_isolated_upscaler(governor=governor)
+                    # Preserve direct instance-level monkeypatches used by offline tests.
+                    if (
+                        "upscale_batch" in base.__dict__
+                        and "upscale_batch" not in created.__dict__
+                    ):
+                        created.upscale_batch = base.__dict__["upscale_batch"]
+                    self._created += 1
+                    instance = created
+
+        if instance is None:
+            instance = self._queue.get()
+
+        if governor is not None:
+            instance.governor = governor
+        try:
+            yield instance
+        finally:
+            self._queue.put(instance)
 
 
 class MangaPipeline:
@@ -62,6 +158,18 @@ class MangaPipeline:
         keep_upscaled_cbz: bool = True,
         verbose: bool = False,
         workers: int = 2,
+        # Parallel volume execution & adaptive resource governor
+        parallel_volumes: Union[int, str] = 1,
+        gpu_concurrency: Union[int, str] = "auto",
+        adaptive_vram: bool = True,
+        vram_high_watermark: float = 80.0,
+        vram_low_watermark: float = 60.0,
+        smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
+        auto_levels: bool = False,
+        strict_chapters: bool = False,
+        size_guard_mode: str = "auto",
+        max_epub_mb: float = DEFAULT_MAX_EPUB_MB,
+        write_report: bool = True,
     ):
         if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
             raise ValueError(
@@ -71,17 +179,58 @@ class MangaPipeline:
             raise ValueError(f"chapters_per_volume must be a non-negative integer, got {chapters_per_volume!r}.")
         if auto_merge_mode == "chunks" and chapters_per_volume <= 0:
             raise ValueError("chapters_per_volume must be > 0 when auto_merge_mode='chunks'.")
+        if isinstance(tile, bool) or not isinstance(tile, int) or tile < 0:
+            raise ValueError(f"tile must be a non-negative integer, got {tile!r}.")
+
+        normalized_parallel = parse_concurrency_option(parallel_volumes, "parallel_volumes")
+        normalized_gpu_concurrency = parse_concurrency_option(gpu_concurrency, "gpu_concurrency")
+
+        self.gpu_profile: GpuProfile = detect_gpu_profile()
+        resolved_parallel = (
+            max(1, self.gpu_profile.recommended_parallel_volumes)
+            if normalized_parallel == "auto"
+            else int(normalized_parallel)
+        )
+        resolved_gpu_slots = (
+            max(1, min(resolved_parallel, self.gpu_profile.recommended_gpu_slots))
+            if normalized_gpu_concurrency == "auto"
+            else max(1, min(resolved_parallel, int(normalized_gpu_concurrency)))
+        )
+        resolved_tile = self.gpu_profile.recommended_tile if tile == 0 else tile
+
+        self.parallel_volumes = normalized_parallel
+        self.gpu_concurrency = normalized_gpu_concurrency
+        self.effective_parallel_volumes = resolved_parallel
+        self.effective_gpu_concurrency = resolved_gpu_slots
+        self.adaptive_vram = bool(adaptive_vram)
+        self.vram_high_watermark = float(vram_high_watermark)
+        self.vram_low_watermark = float(vram_low_watermark)
+
+        self.governor_config = GovernorConfig(
+            enabled=self.adaptive_vram,
+            max_concurrency=self.effective_gpu_concurrency,
+            high_vram_pct=self.vram_high_watermark,
+            low_vram_pct=self.vram_low_watermark,
+        )
+        self.resource_governor = AdaptiveResourceGovernor(config=self.governor_config)
 
         self.upscaler = MangaUpscaler(
             model_name=model_name,
             scale=scale,
-            tile=tile,
+            tile=resolved_tile,
             half=half,
             device=device,
             grayscale=grayscale,
+            auto_levels=auto_levels,
             max_dimension=max_dimension,
             verbose=verbose,
             workers=workers,
+            governor=self.resource_governor,
+            smart_upscale_min_dim=smart_upscale_min_dim,
+        )
+        self._upscaler_pool = _UpscalerPool(
+            upscaler_getter=lambda: self.upscaler,
+            max_size=self.effective_gpu_concurrency,
         )
 
         self.converter = KindleConverter(
@@ -96,15 +245,209 @@ class MangaPipeline:
         )
 
         self.auto_merge_mode = auto_merge_mode
+        self.strict_chapters = strict_chapters
+        self.write_report = write_report
+        self.last_report_path: Optional[Path] = None
+        self.size_guard = SizeGuardConfig(mode=size_guard_mode, max_epub_mb=max_epub_mb)
         self.volume_mapping = volume_mapping
         self.chapters_per_volume = chapters_per_volume
         self.allow_estimated_fallback = bool(allow_estimated_fallback)
         self.keep_extracted = keep_extracted
         self.keep_upscaled_cbz = keep_upscaled_cbz
+        self._state_lock = threading.Lock()
+        self._thread_item_results = threading.local()
+        self._parallel_context = threading.local()
         self.last_failures: List[Dict[str, str]] = []
+        self.last_merge_warnings: List[str] = []
         self._last_item_results: List[Dict[str, Union[str, Path, int, float]]] = []
         # Tests may inject a deterministic interruption at a durable boundary.
         self._resume_interrupt_hook = None
+
+    def _record_item_results(
+        self, items: List[Dict[str, Union[str, Path, int, float]]]
+    ) -> None:
+        copied = list(items)
+        self._thread_item_results.items = copied
+        with self._state_lock:
+            self._last_item_results = copied
+
+    def _create_worker_converter(self) -> KindleConverter:
+        """Create an isolated KindleConverter per worker so last_fallback never races."""
+        base = self.converter
+        worker = KindleConverter(
+            profile=base.profile,
+            output_format=base.output_format,
+            manga_style=base.manga_style,
+            gamma=base.gamma,
+            hq=base.hq,
+            stretch=base.stretch,
+            upscale=base.upscale,
+            webtoon=base.webtoon,
+            color=base.color,
+            cropping=base.cropping,
+            preserve_margin=base.preserve_margin,
+            canvas=base.canvas,
+        )
+        worker.kcc_bin = base.kcc_bin
+        if "convert" in base.__dict__:
+            worker.convert = base.__dict__["convert"]
+        return worker
+
+    def _can_parallelize(self, count: int) -> bool:
+        return (
+            self.effective_parallel_volumes > 1
+            and count > 1
+            and not getattr(self._parallel_context, "in_worker", False)
+        )
+
+    def _run_parallel_tasks(
+        self,
+        tasks: List[Callable[[], Any]],
+        *,
+        item_labels: List[str],
+        record_failures: bool,
+    ) -> List[Any]:
+        """Run volume tasks sequentially or via ThreadPoolExecutor preserving original order."""
+        if not tasks:
+            return []
+
+        if not self._can_parallelize(len(tasks)):
+            results: List[Any] = []
+            for idx, task in enumerate(tasks):
+                try:
+                    results.append(task())
+                except Exception as exc:
+                    if not record_failures:
+                        raise
+                    print(f"[Kira Pipeline Error] Failed to process '{Path(item_labels[idx]).name}': {exc}")
+                    with self._state_lock:
+                        self.last_failures.append({"item": item_labels[idx], "error": str(exc)})
+            return results
+
+        max_workers = min(self.effective_parallel_volumes, len(tasks))
+        ordered_results: List[Any] = [None] * len(tasks)
+        completed_mask: List[bool] = [False] * len(tasks)
+        failures_by_idx: Dict[int, Dict[str, str]] = {}
+        first_exception: Optional[Tuple[int, BaseException]] = None
+
+        def _invoke(task_fn: Callable[[], Any]) -> Any:
+            prev = getattr(self._parallel_context, "in_worker", False)
+            self._parallel_context.in_worker = True
+            try:
+                return task_fn()
+            finally:
+                self._parallel_context.in_worker = prev
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(_invoke, task): idx
+                for idx, task in enumerate(tasks)
+            }
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    ordered_results[idx] = future.result()
+                    completed_mask[idx] = True
+                except Exception as exc:
+                    if record_failures:
+                        print(f"[Kira Pipeline Error] Failed to process '{Path(item_labels[idx]).name}': {exc}")
+                        failures_by_idx[idx] = {"item": item_labels[idx], "error": str(exc)}
+                    elif first_exception is None or idx < first_exception[0]:
+                        first_exception = (idx, exc)
+
+        if failures_by_idx:
+            with self._state_lock:
+                for idx in sorted(failures_by_idx):
+                    self.last_failures.append(failures_by_idx[idx])
+
+        if first_exception is not None:
+            raise first_exception[1]
+
+        return [ordered_results[idx] for idx in range(len(tasks)) if completed_mask[idx]]
+
+    def _process_single_volume(
+        self,
+        input_path: Path,
+        out_dir: Path,
+        extracted_path: Path,
+        raw_images: List[Path],
+        upscaled_dir: Path,
+        start_time: float,
+        *,
+        use_pool: bool,
+    ) -> Dict[str, Union[str, Path, int, float]]:
+        """Execute Stage 2 (governed GPU upscale) and Stage 3 (CPU CBZ/KCC/Canvas) for one volume."""
+        page_count = len(raw_images)
+        print(f"[Kira Pipeline] Extracted {page_count} pages.")
+
+        # 2. Upscale (releases GPU slot + isolated model immediately on exit for GPUxCPU overlap)
+        if use_pool:
+            governor = self.resource_governor
+            with governor.slot():
+                with self._upscaler_pool.acquire(governor=governor) as worker_upscaler:
+                    worker_upscaler.upscale_batch(raw_images, upscaled_dir)
+                    skipped_ai_pages = worker_upscaler.last_batch_stats["smart_skipped_pages"]
+        else:
+            self.upscaler.upscale_batch(raw_images, upscaled_dir)
+            skipped_ai_pages = self.upscaler.last_batch_stats["smart_skipped_pages"]
+
+        # 3. CPU/Disk stage: ComicInfo preservation, optional upscaled CBZ, KCC/Canvas conversion
+        comic_info = extracted_path / "ComicInfo.xml"
+        if not comic_info.is_file():
+            comic_info = min(
+                (path for path in extracted_path.iterdir()
+                 if path.name.casefold() == "comicinfo.xml" and path.is_file()),
+                default=None,
+            )
+        if comic_info is not None:
+            shutil.copy2(comic_info, upscaled_dir / "ComicInfo.xml")
+
+        if self.keep_upscaled_cbz and self.converter.output_format != 'CBZ':
+            upscaled_cbz_dir = out_dir / "upscaled_cbz"
+            upscaled_cbz_dir.mkdir(parents=True, exist_ok=True)
+            from kira.utils import create_cbz_archive
+            create_cbz_archive(upscaled_dir, upscaled_cbz_dir / f"{input_path.stem}_upscaled.cbz")
+
+        worker_converter = self._create_worker_converter() if use_pool else self.converter
+        kindle_output_file = worker_converter.convert(
+            input_path=upscaled_dir,
+            output_dir=out_dir,
+            title=input_path.stem
+        )
+        used_fallback = getattr(worker_converter, 'last_fallback', False)
+        if used_fallback:
+            print("[Kira Pipeline Warning] KCC conversion failed or unavailable; output is a plain CBZ (not Kindle-adapted).")
+
+        guard = enforce_epub_size_limit(kindle_output_file, self.size_guard)
+        output_bytes = sum(path.stat().st_size for path in guard.paths if path.is_file())
+        file_size_mb = output_bytes / (1024 * 1024)
+        elapsed = time.time() - start_time
+
+        stats = {
+            'title': input_path.stem,
+            'input': str(input_path),
+            'output': str(guard.paths[0]),
+            'pages': page_count,
+            'skipped_ai_pages': skipped_ai_pages,
+            'time_seconds': round(elapsed, 2),
+            'size_mb': round(file_size_mb, 2),
+            'size_bytes': output_bytes,
+            'size_guard_action': guard.action,
+            'size_warning': guard.warning,
+            'status': 'fallback' if used_fallback else 'ok'
+        }
+        if guard.action == "split":
+            parts = []
+            for path, pages in zip(guard.paths, guard.part_pages):
+                size = path.stat().st_size
+                parts.append({
+                    "output": str(path), "pages": pages,
+                    "size_bytes": size, "size_mb": round(size / BYTES_PER_MB, 2),
+                })
+            stats["output_parts"] = parts
+        filenames = ", ".join(path.name for path in guard.paths)
+        print(f"[Kira Pipeline] Completed '{input_path.stem}' in {elapsed:.1f}s -> {filenames} ({file_size_mb:.2f} MB)")
+        return stats
 
     def _resume_config_snapshot(self) -> dict:
         canvas = self.converter.canvas
@@ -157,6 +500,14 @@ class MangaPipeline:
                 ),
             },
         }
+        if self.upscaler.smart_upscale_min_dim:
+            config["upscaler"]["smart_upscale_min_dim"] = self.upscaler.smart_upscale_min_dim
+        if self.upscaler.auto_levels:
+            config["upscaler"]["auto_levels"] = True
+        if self.converter.output_format == "EPUB" and self.size_guard.mode != "off" and self.size_guard.max_epub_mb > 0:
+            config["converter"]["size_guard"] = {
+                "mode": self.size_guard.mode, "max_epub_mb": self.size_guard.max_epub_mb,
+            }
         return config
 
     def _resolved_volume_mapping(self) -> Optional[Union[Path, Dict[int, List[int]]]]:
@@ -181,8 +532,9 @@ class MangaPipeline:
         merged_vols_dir: Path,
         *,
         mapping_override: Optional[Any] = None,
+        mapping_source_override: Optional[str] = None,
         manga_title: Optional[str] = None,
-    ) -> Tuple[List[Path], Optional[Dict[int, List[int]]], List[Dict[str, Any]]]:
+    ) -> Tuple[List[Path], Optional[Dict[int, List[int]]], List[Dict[str, Any]], Optional[str]]:
         from kira.merger import VolumeMerger
 
         merger = VolumeMerger(manga_title=manga_title)
@@ -199,7 +551,13 @@ class MangaPipeline:
         if "allow_estimated_fallback" in sig_params:
             kwargs["allow_estimated_fallback"] = self.allow_estimated_fallback
 
-        volume_files = merger.merge_all_volumes(chapters_dir, merged_vols_dir, **kwargs)
+        if "strict_chapters" in sig_params:
+            kwargs["strict_chapters"] = self.strict_chapters
+        try:
+            volume_files = merger.merge_all_volumes(chapters_dir, merged_vols_dir, **kwargs)
+        finally:
+            with self._state_lock:
+                self.last_merge_warnings.extend(merger.last_warnings)
         if not volume_files:
             display_title = merger.manga_title or manga_title or chapters_dir.name
             raise RuntimeError(
@@ -208,7 +566,7 @@ class MangaPipeline:
                 "--chapters-per-volume, --allow-estimated-fallback, or --auto-merge-mode "
                 "(chunks / off_chapters / off_single)."
             )
-        return volume_files, merger.last_mapping, merger.last_plan
+        return volume_files, merger.last_mapping, merger.last_plan, mapping_source_override or merger.last_mapping_source
 
     @staticmethod
     def _combine_chapter_items_to_dir(chapter_items: List[Path], target_dir: Path) -> List[Path]:
@@ -255,7 +613,7 @@ class MangaPipeline:
         Process a single manga archive or image directory.
 
         Steps:
-            1. Extract pages (CBZ, ZIP, CBR, RAR, or directory)
+            1. Extract pages (CBZ, ZIP, CBR, RAR, PDF, or directory)
             2. Upscale images with Real-ESRGAN
             3. Convert upscaled images to Kindle format (EPUB/MOBI/AZW3) via KCC
         """
@@ -263,7 +621,7 @@ class MangaPipeline:
         out_dir = resolve_google_drive_path(str(output_dir))
         out_dir.mkdir(parents=True, exist_ok=True)
         if _allow_bundle_expansion:
-            self._last_item_results = []
+            self._record_item_results([])
 
         if resume:
             from kira.resume import ResumeManifest, input_fingerprint
@@ -282,15 +640,18 @@ class MangaPipeline:
                 and self.auto_merge_mode != "off_single"
                 and input_path.is_file()
                 and input_path.suffix.lower() in SUPPORTED_ARCHIVE_EXTS
+                and input_path.suffix.lower() != ".pdf"
             ):
                 previous_batch = store.data.get("batch") or {}
                 source_signature = input_fingerprint(input_path)
                 saved_mapping = None
+                saved_mapping_source = None
                 if (
                     previous_batch.get("input_root") == str(input_path.resolve())
                     and previous_batch.get("source_signature") == source_signature
                 ):
                     saved_mapping = previous_batch.get("grouping_mapping")
+                    saved_mapping_source = previous_batch.get("grouping_mapping_source")
                 probe_root = Path(tempfile.mkdtemp(prefix="resume_bundle_", dir=str(get_safe_temp_dir("work"))))
                 try:
                     probe_extractor = MangaExtractor(temp_dir=probe_root / "extracted")
@@ -318,28 +679,35 @@ class MangaPipeline:
                                 "units": chapter_units,
                                 "updated": time.time(),
                             })
-                            results = []
-                            for chapter_item in nested_items:
-                                results.append(self.process_item(
-                                    chapter_item,
+                            chapter_tasks = [
+                                (lambda ch=chapter_item: self.process_item(
+                                    ch,
                                     out_dir,
                                     temp_dir=temp_dir,
                                     resume=True,
-                                    _resume_key=f"{input_path.resolve()}::{chapter_item.stem}",
+                                    _resume_key=f"{input_path.resolve()}::{ch.stem}",
                                     _resume_identity={
                                         "source": source_signature,
-                                        "chapter": chapter_item.name,
+                                        "chapter": ch.name,
                                     },
                                     _allow_bundle_expansion=False,
                                 ))
-                            self._last_item_results = results
+                                for chapter_item in nested_items
+                            ]
+                            results = self._run_parallel_tasks(
+                                chapter_tasks,
+                                item_labels=[str(ch) for ch in nested_items],
+                                record_failures=False,
+                            )
+                            self._record_item_results(results)
                             return results[-1]
 
                         bundle_title = self._derive_bundle_title(input_path)
-                        volume_files, last_mapping, last_plan = self._merge_chapters_dir(
+                        volume_files, last_mapping, last_plan, mapping_source = self._merge_chapters_dir(
                             extracted_path,
                             probe_root / "merged_volumes",
                             mapping_override=saved_mapping,
+                            mapping_source_override=saved_mapping_source,
                             manga_title=bundle_title,
                         )
                         plan_by_output = {plan["output"]: plan for plan in last_plan}
@@ -358,26 +726,32 @@ class MangaPipeline:
                             "config_snapshot": self._resume_config_snapshot(),
                             "source_signature": source_signature,
                             "grouping_mapping": last_mapping,
+                            "grouping_mapping_source": mapping_source,
                             "grouping_plan": last_plan,
                             "units": volume_units,
                             "updated": time.time(),
                         })
-                        results = []
-                        for volume_file in volume_files:
-                            volume_plan = plan_by_output.get(volume_file.stem, {})
-                            results.append(self.process_item(
-                                volume_file,
+                        volume_tasks = [
+                            (lambda vf=volume_file, vp=plan_by_output.get(volume_file.stem, {}): self.process_item(
+                                vf,
                                 out_dir,
                                 temp_dir=temp_dir,
                                 resume=True,
-                                _resume_key=f"{input_path.resolve()}::{volume_file.stem}",
+                                _resume_key=f"{input_path.resolve()}::{vf.stem}",
                                 _resume_identity={
                                     "source": source_signature,
-                                    "volume": volume_plan,
+                                    "volume": vp,
                                 },
                                 _allow_bundle_expansion=False,
                             ))
-                        self._last_item_results = results
+                            for volume_file in volume_files
+                        ]
+                        results = self._run_parallel_tasks(
+                            volume_tasks,
+                            item_labels=[str(vf) for vf in volume_files],
+                            record_failures=False,
+                        )
+                        self._record_item_results(results)
                         return results[-1]
                 finally:
                     shutil.rmtree(probe_root, ignore_errors=True)
@@ -419,7 +793,7 @@ class MangaPipeline:
                     interrupt_hook=self._resume_interrupt_hook,
                 )
                 if _allow_bundle_expansion:
-                    self._last_item_results = [stat]
+                    self._record_item_results([stat])
                 return stat
             finally:
                 shutil.rmtree(stage_dir, ignore_errors=True)
@@ -434,8 +808,9 @@ class MangaPipeline:
         work_dir = Path(
             tempfile.mkdtemp(prefix=f"{safe_stem[:60]}_", dir=str(work_base))
         )
+        use_pool = self.effective_parallel_volumes > 1
         extracted_dir = work_dir / "extracted"
-        upscaled_dir = work_dir / "upscaled"
+        upscaled_dir = work_dir / (f"{safe_stem[:60]}_upscaled" if use_pool else "upscaled")
 
         extractor = MangaExtractor(temp_dir=extracted_dir)
 
@@ -454,16 +829,24 @@ class MangaPipeline:
             if _allow_bundle_expansion and not has_direct_images and len(nested_items) >= 2:
                 if self.auto_merge_mode == "off_chapters":
                     print(f"[Kira Pipeline] '{input_path.name}' is a chapter bundle ({len(nested_items)} chapters). Processing each chapter individually (off_chapters)...")
-                    expanded_stats = []
-                    for ch_idx, ch_item in enumerate(nested_items, 1):
-                        print(f"\n[Kira Pipeline] Processing Chapter [{ch_idx}/{len(nested_items)}]: {ch_item.name}")
-                        expanded_stats.append(self.process_item(
-                            ch_item,
+                    def _run_ch(idx: int, item: Path):
+                        print(f"\n[Kira Pipeline] Processing Chapter [{idx}/{len(nested_items)}]: {item.name}")
+                        return self.process_item(
+                            item,
                             out_dir,
                             temp_dir=temp_dir,
                             _allow_bundle_expansion=False,
-                        ))
-                    self._last_item_results = expanded_stats
+                        )
+
+                    expanded_stats = self._run_parallel_tasks(
+                        [
+                            (lambda i=ch_idx, ch=ch_item: _run_ch(i, ch))
+                            for ch_idx, ch_item in enumerate(nested_items, 1)
+                        ],
+                        item_labels=[str(ch) for ch in nested_items],
+                        record_failures=False,
+                    )
+                    self._record_item_results(expanded_stats)
                     return expanded_stats[-1]
 
                 if self.auto_merge_mode == "off_single":
@@ -473,68 +856,185 @@ class MangaPipeline:
                     print(f"[Kira Pipeline] '{input_path.name}' is a chapter bundle ({len(nested_items)} chapters). Grouping volumes (mode={self.auto_merge_mode})...")
                     bundle_title = self._derive_bundle_title(input_path)
                     merged_vols_dir = work_dir / "merged_volumes"
-                    volume_files, _, _ = self._merge_chapters_dir(
+                    volume_files, _, _, _ = self._merge_chapters_dir(
                         extracted_path,
                         merged_vols_dir,
                         manga_title=bundle_title,
                     )
-                    expanded_stats = []
-                    for vol_idx, vol_file in enumerate(volume_files, 1):
-                        print(f"\n[Kira Pipeline] Processing Grouped Volume [{vol_idx}/{len(volume_files)}]: {vol_file.name}")
-                        expanded_stats.append(self.process_item(
-                            vol_file,
+                    def _run_vol(idx: int, vol: Path):
+                        print(f"\n[Kira Pipeline] Processing Grouped Volume [{idx}/{len(volume_files)}]: {vol.name}")
+                        return self.process_item(
+                            vol,
                             out_dir,
                             temp_dir=temp_dir,
                             _allow_bundle_expansion=False,
-                        ))
-                    self._last_item_results = expanded_stats
+                        )
+
+                    expanded_stats = self._run_parallel_tasks(
+                        [
+                            (lambda i=vol_idx, vf=vol_file: _run_vol(i, vf))
+                            for vol_idx, vol_file in enumerate(volume_files, 1)
+                        ],
+                        item_labels=[str(vf) for vf in volume_files],
+                        record_failures=False,
+                    )
+                    self._record_item_results(expanded_stats)
                     return expanded_stats[-1]
 
-            page_count = len(raw_images)
-            print(f"[Kira Pipeline] Extracted {page_count} pages.")
-
-            # 2. Upscale
-            upscaled_images = self.upscaler.upscale_batch(raw_images, upscaled_dir)
-
-            # Option to output upscaled CBZ alongside Kindle file
-            if self.keep_upscaled_cbz and self.converter.output_format != 'CBZ':
-                upscaled_cbz_dir = out_dir / "upscaled_cbz"
-                upscaled_cbz_dir.mkdir(parents=True, exist_ok=True)
-                from kira.utils import create_cbz_archive
-                create_cbz_archive(upscaled_dir, upscaled_cbz_dir / f"{input_path.stem}_upscaled.cbz")
-
-            # 3. Kindle Convert
-            kindle_output_file = self.converter.convert(
-                input_path=upscaled_dir,
-                output_dir=out_dir,
-                title=input_path.stem
+            stats = self._process_single_volume(
+                input_path=input_path,
+                out_dir=out_dir,
+                extracted_path=extracted_path,
+                raw_images=raw_images,
+                upscaled_dir=upscaled_dir,
+                start_time=start_time,
+                use_pool=use_pool,
             )
-            used_fallback = getattr(self.converter, 'last_fallback', False)
-            if used_fallback:
-                print("[Kira Pipeline Warning] KCC conversion failed or unavailable; output is a plain CBZ (not Kindle-adapted).")
-
-            elapsed = time.time() - start_time
-            file_size_mb = kindle_output_file.stat().st_size / (1024 * 1024) if kindle_output_file.exists() and kindle_output_file.is_file() else 0.0
-
-            stats = {
-                'title': input_path.stem,
-                'input': str(input_path),
-                'output': str(kindle_output_file),
-                'pages': page_count,
-                'time_seconds': round(elapsed, 2),
-                'size_mb': round(file_size_mb, 2),
-                'status': 'fallback' if used_fallback else 'ok'
-            }
 
             if _allow_bundle_expansion:
-                self._last_item_results = [stats]
-            print(f"[Kira Pipeline] Completed '{input_path.stem}' in {elapsed:.1f}s -> {kindle_output_file.name} ({file_size_mb:.2f} MB)")
+                self._record_item_results([stats])
             return stats
 
         finally:
             # Clean up temporary work directory
             if not self.keep_extracted and work_dir.exists():
                 shutil.rmtree(work_dir, ignore_errors=True)
+
+    @staticmethod
+    def _directory_items(root: Path) -> List[Path]:
+        return natural_sort_filenames([
+            entry for entry in root.iterdir()
+            if (entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS)
+            or (entry.is_dir() and get_image_files(entry, recursive=False))
+        ])
+
+    @staticmethod
+    def _validate_distinct_titles(items: List[Path]) -> None:
+        names_by_title: Dict[str, List[str]] = {}
+        for item in items:
+            names_by_title.setdefault(item.stem, []).append(item.name)
+        collisions = [
+            ", ".join(names) for names in names_by_title.values() if len(names) > 1
+        ]
+        if collisions:
+            raise RuntimeError(
+                "Independent inputs share the same output title. Rename one input in each group: "
+                + " / ".join(collisions)
+            )
+
+    def _group_directory_items(self, items: List[Path]) -> bool:
+        from kira.merger import has_chapter_prefix
+
+        return len(items) >= 2 and (
+            self.auto_merge_mode in ("chunks", "off_single")
+            or any(has_chapter_prefix(item.name) for item in items)
+        )
+
+    def plan_batch(
+        self,
+        input_dir: Union[str, Path],
+        output_dir: Union[str, Path],
+        resume: bool = False,
+    ) -> Dict[str, Any]:
+        """Preview inputs, volume grouping, audit, and completed checkpoints."""
+        from kira.merger import VolumeMerger
+        from kira.resume import ResumeManifest, input_fingerprint
+
+        root = resolve_google_drive_path(str(input_dir))
+        output = resolve_google_drive_path(str(output_dir))
+        if not root.exists():
+            raise FileNotFoundError(f"Input path not found: {root}")
+
+        store = ResumeManifest(output, create=False) if resume else None
+        config = self._resume_config_fingerprint() if resume else None
+        previous = (store.data.get("batch") or {}) if store else {}
+        plan = {"input": str(root), "output": str(output), "items": [], "warnings": [], "audits": []}
+
+        def signature(path):
+            return input_fingerprint(path) if resume else None
+
+        def add_unit(title, label, source, identity, **details):
+            skip = store is not None and store.can_skip(label, identity, config)
+            plan["items"].append({
+                "title": title, "input": str(source), **details,
+                "action": "skip (resume)" if skip else "process",
+            })
+
+        def add_volumes(directory, original, original_signature, manga_title=None):
+            merger = VolumeMerger(manga_title=manga_title)
+            mapping = self._resolved_volume_mapping()
+            mapping_source = None
+            if (
+                previous.get("input_root") == str(original.resolve())
+                and previous.get("source_signature") == original_signature
+                and previous.get("grouping_mapping")
+            ):
+                mapping = previous["grouping_mapping"]
+                mapping_source = previous.get("grouping_mapping_source")
+            volumes = merger.plan_volumes(
+                directory, mapping=mapping, mode=self.auto_merge_mode,
+                chapters_per_volume=self.chapters_per_volume,
+                allow_estimated_fallback=self.allow_estimated_fallback, strict_chapters=self.strict_chapters,
+            )
+            if not volumes:
+                warning = "\n".join(merger.last_warnings)
+                raise RuntimeError(f"No volumes planned for '{original.name}' in {self.auto_merge_mode} mode. {warning}".strip())
+            plan["warnings"].extend(merger.last_warnings)
+            plan["audits"].append({
+                "input": str(original),
+                "missing_by_volume": merger.last_audit["missing_by_volume"],
+                "orphan_files": [path.relative_to(directory.resolve()).as_posix() for path in merger.last_audit["orphan_files"]],
+            })
+            for volume in volumes:
+                title = volume["output"]
+                add_unit(
+                    title, f"{original.resolve()}::{title}", original,
+                    {"source": original_signature, "volume": volume},
+                    mapping_source=mapping_source or merger.last_mapping_source, volume=volume["volume"], chapters=volume["chapters"],
+                )
+
+        def add_input(path, identity, label):
+            if path.is_file() and path.suffix.lower() not in SUPPORTED_ARCHIVE_EXTS:
+                raise ValueError(f"Unsupported archive format: {path.suffix.lower()}")
+            if path.is_file() and path.suffix.lower() != ".pdf" and self.auto_merge_mode != "off_single":
+                with tempfile.TemporaryDirectory(prefix="kira-plan-") as scratch:
+                    archive_root, _ = MangaExtractor(scratch).extract(path)
+                    nested = self._directory_items(archive_root)
+                    if len(nested) >= 2 and not get_image_files(archive_root, recursive=False):
+                        if self.auto_merge_mode != "off_chapters":
+                            add_volumes(archive_root, path, identity, self._derive_bundle_title(path))
+                        else:
+                            for chapter in nested:
+                                add_unit(
+                                    chapter.stem, f"{path.resolve()}::{chapter.stem}", path,
+                                    {"source": identity, "chapter": chapter.name},
+                                    mapping_source="off_chapters", chapters=[chapter.name],
+                                )
+                        return
+            source = "off_single" if self.auto_merge_mode == "off_single" else "off_chapters"
+            add_unit(path.stem, label, path, identity, mapping_source=source)
+
+        if root.is_file() or get_image_files(root, recursive=False):
+            add_input(root, signature(root), str(root.resolve()))
+        else:
+            items = self._directory_items(root)
+            group = self._group_directory_items(items)
+            if self.auto_merge_mode == "off_single" and items:
+                title = (
+                    (re.sub(r"[^A-Za-z0-9_.-]+", "_", root.name).strip("._") or "Combined")
+                    if group else items[0].stem
+                )
+                add_unit(
+                    title, f"{root.resolve()}::{title}", root, signature(root),
+                    mapping_source="off_single", chapters=[item.name for item in items],
+                )
+            elif group and self.auto_merge_mode != "off_chapters":
+                add_volumes(root, root, signature(root))
+            else:
+                self._validate_distinct_titles(items)
+                for item in items:
+                    add_input(item, signature(item), str(item.resolve()))
+        return plan
 
     def process_directory(
         self,
@@ -546,32 +1046,32 @@ class MangaPipeline:
         """
         Process all manga archives or image folders inside an input directory.
         """
+        batch_started = time.monotonic()
+        self.last_report_path = None
         resume = resume or zip_batch
         in_path = resolve_google_drive_path(str(input_dir))
         out_path = resolve_google_drive_path(str(output_dir))
         out_path.mkdir(parents=True, exist_ok=True)
         self.last_failures = []
+        self.last_merge_warnings = []
 
         if not in_path.exists():
             raise FileNotFoundError(f"Input directory not found: {in_path}")
 
-        # Scan for supported archives or subdirectories
-        items_to_process = []
-        for entry in in_path.iterdir():
-            if entry.is_file() and entry.suffix.lower() in SUPPORTED_ARCHIVE_EXTS:
-                items_to_process.append(entry)
-            elif entry.is_dir() and get_image_files(entry, recursive=False):
-                items_to_process.append(entry)
-
-        items_to_process = natural_sort_filenames(items_to_process)
+        items_to_process = self._directory_items(in_path)
 
         if not items_to_process:
             print(f"[Kira Pipeline Warning] No manga archives or image folders found in {in_path}")
             return []
 
+        group_items = self._group_directory_items(items_to_process)
+        if not group_items or self.auto_merge_mode == "off_chapters":
+            self._validate_distinct_titles(items_to_process)
+
         store = None
         source_signature = None
         saved_mapping = None
+        saved_mapping_source = None
         if resume:
             from kira.resume import ResumeManifest, input_fingerprint
             store = ResumeManifest(out_path)
@@ -582,16 +1082,18 @@ class MangaPipeline:
                 and previous_batch.get("source_signature") == source_signature
             ):
                 saved_mapping = previous_batch.get("grouping_mapping")
+                saved_mapping_source = previous_batch.get("grouping_mapping_source")
 
         # Check if the folder contains loose chapters that should be merged/combined
-        is_chapters = any(re.search(r"(?:ch|chapter|cap|c)[\s_\-\.]*\d+", item.name, re.IGNORECASE) for item in items_to_process)
         grouped_chapters = False
         grouping_mapping = None
+        grouping_mapping_source = None
         grouping_plan = []
         temp_dirs_to_clean: List[Path] = []
+        results: List[Dict[str, Any]] = []
 
         try:
-            if len(items_to_process) >= 2 and (is_chapters or self.auto_merge_mode in ("chunks", "off_single")):
+            if group_items:
                 if self.auto_merge_mode == "off_chapters":
                     print(f"\n[Kira Pipeline] Detected {len(items_to_process)} chapter items in {in_path}; auto-merge disabled (off_chapters).")
                 elif self.auto_merge_mode == "off_single":
@@ -607,10 +1109,11 @@ class MangaPipeline:
                     merged_vols_dir = Path(tempfile.mkdtemp(prefix="auto_merged_", dir=str(get_safe_temp_dir("auto_merged_vols"))))
                     temp_dirs_to_clean.append(merged_vols_dir)
                     try:
-                        volume_files, grouping_mapping, grouping_plan = self._merge_chapters_dir(
+                        volume_files, grouping_mapping, grouping_plan, grouping_mapping_source = self._merge_chapters_dir(
                             in_path,
                             merged_vols_dir,
                             mapping_override=saved_mapping,
+                            mapping_source_override=saved_mapping_source,
                         )
                     except Exception as exc:
                         print(f"[Kira Pipeline Error] {exc}")
@@ -638,6 +1141,7 @@ class MangaPipeline:
                     "config_snapshot": self._resume_config_snapshot(),
                     "source_signature": source_signature,
                     "grouping_mapping": grouping_mapping,
+                    "grouping_mapping_source": grouping_mapping_source,
                     "grouping_plan": grouping_plan,
                     "units": units,
                     "updated": time.time(),
@@ -648,49 +1152,91 @@ class MangaPipeline:
 
             print(f"\n==================================================")
             print(f" Kira Manga Pipeline - Batch Processing ({len(items_to_process)} items)")
-            print(f" Input:  {in_path}")
-            print(f" Output: {out_path}")
-            print(f" Device: {self.upscaler.device_str} | Model: {self.upscaler.model_name}")
-            print(f" Target: Kindle ({self.converter.profile}) -> {self.converter.output_format}")
+            print(f" Input:    {in_path}")
+            print(f" Output:   {out_path}")
+            print(f" Device:   {self.upscaler.device_str} ({self.gpu_profile.tier}) | Model: {self.upscaler.model_name}")
+            print(f" Target:   Kindle ({self.converter.profile}) -> {self.converter.output_format}")
+            print(
+                f" Parallel: {self.effective_parallel_volumes} vol(s) | "
+                f"GPU slots: {self.effective_gpu_concurrency} | "
+                f"Adaptive VRAM: {'on' if self.adaptive_vram else 'off'}"
+            )
             print(f"==================================================\n")
 
-            results = []
-            run_lock = store.locked() if store is not None else nullcontext()
-            with run_lock:
-                if store is not None:
-                    store.set_batch(batch_snapshot)
-                for idx, item in enumerate(items_to_process, 1):
-                    print(f"\n--- Processing Item [{idx}/{len(items_to_process)}]: {item.name} ---")
-                    try:
+            if store is not None:
+                store.set_batch(batch_snapshot)
+
+            is_parallel_batch = self._can_parallelize(len(items_to_process))
+            is_virtual = grouped_chapters or self.auto_merge_mode == "off_single"
+            total_items = len(items_to_process)
+
+            def _make_item_task(item_idx: int, item_path: Path):
+                def _run_item():
+                    print(f"\n--- Processing Item [{item_idx}/{total_items}]: {item_path.name} ---")
+                    self._thread_item_results.items = None
+                    if not is_parallel_batch:
                         self._last_item_results = []
-                        if resume:
-                            is_virtual = grouped_chapters or self.auto_merge_mode == "off_single"
-                            stat = self.process_item(
-                                item,
-                                out_path,
-                                resume=True,
-                                _resume_key=(f"{in_path.resolve()}::{item.stem}" if is_virtual else str(item.resolve())),
-                                _resume_identity=(
-                                    {"source": source_signature, "volume": plan_by_output.get(item.stem, {})}
-                                    if grouped_chapters else (source_signature if self.auto_merge_mode == "off_single" else None)
-                                ),
-                            )
-                        else:
-                            stat = self.process_item(item, out_path)
-                        if self._last_item_results:
-                            results.extend(self._last_item_results)
-                        elif stat:
-                            results.append(stat)
-                    except Exception as e:
-                        print(f"[Kira Pipeline Error] Failed to process '{item.name}': {e}")
-                        self.last_failures.append({"item": str(item), "error": str(e)})
-                if zip_batch and not self.last_failures:
+                    if resume:
+                        stat = self.process_item(
+                            item_path,
+                            out_path,
+                            resume=True,
+                            _resume_key=(f"{in_path.resolve()}::{item_path.stem}" if is_virtual else str(item_path.resolve())),
+                            _resume_identity=(
+                                {"source": source_signature, "volume": plan_by_output.get(item_path.stem, {})}
+                                if grouped_chapters else (source_signature if self.auto_merge_mode == "off_single" else None)
+                            ),
+                        )
+                    else:
+                        stat = self.process_item(item_path, out_path)
+                    expanded = getattr(self._thread_item_results, "items", None)
+                    if expanded:
+                        return list(expanded)
+                    if not is_parallel_batch and self._last_item_results:
+                        return list(self._last_item_results)
+                    return [stat] if stat else []
+                return _run_item
+
+            item_tasks = [
+                _make_item_task(idx, item)
+                for idx, item in enumerate(items_to_process, 1)
+            ]
+            per_item_results = self._run_parallel_tasks(
+                item_tasks,
+                item_labels=[str(item) for item in items_to_process],
+                record_failures=True,
+            )
+            for chunk in per_item_results:
+                results.extend(chunk)
+            if zip_batch and not self.last_failures:
+                try:
                     results.append(self.create_batch_zip(out_path))
+                except (OSError, RuntimeError) as exc:
+                    self.last_failures.append({"item": "Batch ZIP", "error": str(exc)})
+                    raise
 
             return results
         finally:
             for temp_path in temp_dirs_to_clean:
                 shutil.rmtree(temp_path, ignore_errors=True)
+            if self.write_report and (results or self.last_failures):
+                try:
+                    self.last_report_path = write_batch_report(
+                        out_path, results, self.last_failures,
+                        {
+                            "model": self.upscaler.model_name,
+                            "profile": self.converter.profile,
+                            "format": self.converter.output_format,
+                            "canvas": self.converter.canvas.enabled,
+                            "auto_merge_mode": self.auto_merge_mode,
+                            "device": self.upscaler.device_str,
+                            "gpu": self.gpu_profile.gpu_name,
+                            "elapsed_seconds": time.monotonic() - batch_started,
+                        },
+                        warnings=self.last_merge_warnings,
+                    )
+                except OSError as exc:
+                    print(f"[Kira Pipeline Warning] Failed to write the batch report: {exc}")
 
     @staticmethod
     def _validate_batch_zip(path: Path, expected_members: Optional[List[str]] = None) -> List[str]:
@@ -743,17 +1289,21 @@ class MangaPipeline:
                 if record.get("fallback") or record.get("effective_format") != record.get("requested_format"):
                     raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
                 primary = [artifact for artifact in record.get("artifacts", []) if artifact.get("kind") == "primary"]
-                if len(primary) != 1:
-                    raise ResumeError(f"Batch item has no unique primary artifact: {unit.get('label', item_id)}")
-                artifact = primary[0]
-                path = Path(artifact["path"])
-                actual = validate_artifact(path, artifact.get("pages"))
-                if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
-                    raise ResumeError(f"Batch artifact changed after completion; preserving it: {path}")
-                member = path.name
-                if Path(member).name != member or member in {"", ".", ".."} or "/" in member or "\\" in member:
-                    raise ResumeError(f"Unsafe batch artifact name: {member!r}")
-                artifacts.append({**artifact, "member": member, "unit_id": item_id})
+                predicted_parts = (record.get("result") or {}).get("output_parts") or []
+                expected_count = len(predicted_parts) or 1
+                if len(primary) != expected_count or (
+                    predicted_parts and [item["path"] for item in primary] != [part["output"] for part in predicted_parts]
+                ):
+                    raise ResumeError(f"Batch item has an incomplete or ambiguous set of primary artifacts: {unit.get('label', item_id)}")
+                for artifact in primary:
+                    path = Path(artifact["path"])
+                    actual = validate_artifact(path, artifact.get("pages"))
+                    if actual["sha256"] != artifact["sha256"] or actual["size"] != artifact["size"]:
+                        raise ResumeError(f"Batch artifact changed after completion; preserving it: {path}")
+                    member = path.name
+                    if member in {"", ".", ".."} or "/" in member or "\\" in member:
+                        raise ResumeError(f"Unsafe batch artifact name: {member!r}")
+                    artifacts.append({**artifact, "member": member, "unit_id": item_id})
 
             members = [artifact["member"] for artifact in artifacts]
             if len(set(members)) != len(members):
