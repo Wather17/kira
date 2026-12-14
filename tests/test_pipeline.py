@@ -837,3 +837,22 @@ def test_pipeline_records_smart_upscale_summary(tmp_path):
     load.assert_not_called()
     assert result["skipped_ai_pages"] == 2
     assert pipeline._resume_config_snapshot()["upscaler"]["smart_upscale_min_dim"] == 300
+
+
+def test_pipeline_applies_auto_levels_and_versions_resume_configuration(tmp_path):
+    import zipfile
+
+    source = tmp_path / "scan"
+    source.mkdir()
+    with Image.new("L", (40, 50), 220) as image:
+        image.paste(45, (0, 0, 10, 50))
+        image.save(source / "001.png")
+
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ", smart_upscale_min_dim=1, auto_levels=True)
+    result = pipeline.process_item(source, tmp_path / "out")
+    with zipfile.ZipFile(result["output"]) as archive:
+        pages = [name for name in archive.namelist() if name.endswith(".png")]
+        assert len(pages) == 1
+        with archive.open(pages[0]) as page, Image.open(page) as image:
+            assert image.convert("L").getextrema() == (0, 255)
+    assert pipeline._resume_config_snapshot()["upscaler"]["auto_levels"] is True

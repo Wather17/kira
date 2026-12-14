@@ -116,4 +116,5 @@ Os arquivos gerados pelo Kira incluem capas comerciais em alta resolução prepa
 
 - **Leitura Oriental (Right-to-Left)**: Todos os volumes gerados pelo Kira abrem nativamente no sentido oriental de leitura de mangás (passar a página para a esquerda avança a história).
 - **Tratamento de Páginas Duplas**: Páginas duplas de ação (*double spreads*) são automaticamente detectadas e adaptadas para exibição nítida na orientação paisagem ou divididas perfeitamente para leitura contínua.
+- **Auto-Levels**. Em scans antigos, `--auto-levels` clareia o fundo e escurece o nanquim. Com o modo cinza desligado, o filtro preserva páginas coloridas. Páginas quase uniformes mantêm os níveis de entrada.
 - **Ajuste de Gama (Contraste e-Ink)**: Telas de tinta eletrônica podem clarear traços sutis de nanquim. Você pode usar a flag `--gamma 1.1` para escurecer traços finos e acentuar sombras.

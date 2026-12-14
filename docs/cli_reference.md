@@ -61,6 +61,7 @@ kira process [OPÇÕES]
 | `--adaptive-vram / --no-adaptive-vram` | `FLAG` | `True` | Ativa o governador adaptativo de VRAM/RAM/disco para reduzir a concorrência sob pressão e retomar após cooldown. |
 | `--vram-high-watermark` | `FLOAT` | `80.0` | Percentual de VRAM usada que dispara redução de slots concorrentes (`0 < low < high < 100`). |
 | `--vram-low-watermark` | `FLOAT` | `60.0` | Percentual de VRAM usada abaixo do qual o governador retoma slots após cooldown. |
+| `--auto-levels / --no-auto-levels` | `FLAG` | `False` | Clareia o papel e reforça o contraste de scans lavados. |
 | `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
 | `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale das páginas. |
 | `-v, --verbose` | `FLAG` | `False` | Exibe logs adicionais, incluindo mensagens dos blocos do Real-ESRGAN. |
@@ -130,6 +131,7 @@ kira colab-run [OPÇÕES]
 | `--canvas-left` | `FLOAT` | `3.0` | Margem esquerda do canvas, em percentual. |
 | `--canvas-right` | `FLOAT` | `3.0` | Margem direita do canvas, em percentual. |
 | `--tile` | `INT` | `600` | Tamanho inicial do bloco do Real-ESRGAN na GPU remota. |
+| `--auto-levels / --no-auto-levels` | `FLAG` | `False` | Clareia o papel e reforça o contraste de scans lavados. |
 | `--smart-upscale-min-dim` | `INT` | `2000` | Pula o upscale em páginas com resolução suficiente. `0` força o upscale em todas as páginas. |
 | `-w, --workers` | `INT` | `2` | Quantidade de workers para o upscale remoto. |
 | `--session-name` | `TEXT` | `kira-remote` | Nome da sessão no Colab CLI. |

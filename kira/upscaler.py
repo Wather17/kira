@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
+from kira.preprocess import apply_auto_levels
 from kira.resources import AdaptiveResourceGovernor
 from kira.utils import natural_sort_filenames, suppress_stdout_stderr
 
@@ -108,6 +109,7 @@ class MangaUpscaler:
         workers: int = 2,
         governor: Optional[AdaptiveResourceGovernor] = None,
         smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
+        auto_levels: bool = False,
     ):
         if model_name not in MODEL_URLS:
             default_model = "RealESRGAN_x4plus_anime_6B"
@@ -119,6 +121,7 @@ class MangaUpscaler:
         self.tile_pad = tile_pad
         self.pre_pad = pre_pad
         self.grayscale = grayscale
+        self.auto_levels = auto_levels
         self.max_dimension = max_dimension
         self.smart_upscale_min_dim = normalize_smart_upscale_min_dim(smart_upscale_min_dim)
         self.last_batch_stats = {"ai_upscaled_pages": 0, "smart_skipped_pages": 0}
@@ -168,6 +171,7 @@ class MangaUpscaler:
             half=self.half,
             device=self.device_str,
             grayscale=self.grayscale,
+            auto_levels=self.auto_levels,
             max_dimension=self.max_dimension,
             weights_dir=self.weights_dir,
             verbose=self.verbose,
@@ -368,6 +372,9 @@ class MangaUpscaler:
                 ratio = self.max_dimension / max_side
                 new_w, new_h = int(w * ratio), int(h * ratio)
                 output = cv2.resize(output, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        if self.auto_levels:
+            output = apply_auto_levels(output)
 
         if output_path.suffix.lower() in ('.jpg', '.jpeg'):
             written = cv2.imwrite(str(output_path), output, [cv2.IMWRITE_JPEG_QUALITY, 95])

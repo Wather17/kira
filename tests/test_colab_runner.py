@@ -301,3 +301,15 @@ def test_remote_script_forwards_smart_upscale_threshold():
     assert command[command.index("--smart-upscale-min-dim") + 1] == "0"
     with pytest.raises(ValueError, match="smart_upscale_min_dim"):
         run_pipeline_on_colab("Manga", "Out", smart_upscale_min_dim=-1)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_remote_script_passes_auto_levels(enabled):
+    script = _build_remote_script_code(
+        "Manga", "Out", "RealESRGAN_x4plus_anime_6B", "K11", "EPUB", 600, 2,
+        auto_levels=enabled,
+    )
+    with patch("os.path.exists", return_value=True), patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        exec(script, {})
+    assert ("--auto-levels" in run.call_args.args[0]) is enabled
