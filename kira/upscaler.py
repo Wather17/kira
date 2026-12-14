@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import threading
 import urllib.request
 from pathlib import Path
@@ -62,7 +63,11 @@ class MangaUpscaler:
         verbose: bool = False,
         workers: int = 2,
     ):
-        self.model_name = model_name if model_name in MODEL_URLS else 'RealESRGAN_x4plus_anime_6B'
+        if model_name not in MODEL_URLS:
+            default_model = "RealESRGAN_x4plus_anime_6B"
+            print(f"[Kira Warning] Unknown model {model_name!r}. Using {default_model}.")
+            model_name = default_model
+        self.model_name = model_name
         self.scale = scale
         self.tile = tile
         self.tile_pad = tile_pad
@@ -93,7 +98,6 @@ class MangaUpscaler:
 
         # Model weights path
         self.weights_dir = Path(weights_dir) if weights_dir else Path.home() / '.kira' / 'weights'
-        self.weights_dir.mkdir(parents=True, exist_ok=True)
         self.weights_path = self.weights_dir / f"{self.model_name}.pth"
 
         self.upscaler = None
@@ -101,18 +105,32 @@ class MangaUpscaler:
 
     def download_weights_if_needed(self) -> Path:
         """Download Real-ESRGAN model weights if not present locally."""
-        if not self.weights_path.exists():
-            url = MODEL_URLS[self.model_name]['url']
-            print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
-            
-            def _progress(count, block_size, total_size):
-                percent = int(count * block_size * 100 / total_size)
+        if self.weights_path.exists():
+            return self.weights_path
+
+        self.weights_dir.mkdir(parents=True, exist_ok=True)
+        url = MODEL_URLS[self.model_name]['url']
+        print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
+
+        def _progress(count, block_size, total_size):
+            if total_size > 0:
+                percent = min(100, count * block_size * 100 // total_size)
                 sys.stdout.write(f"\rDownloading weights: {percent}%")
                 sys.stdout.flush()
 
-            urllib.request.urlretrieve(url, self.weights_path, _progress)
-            print("\n[Kira] Weights download complete!")
+        with tempfile.NamedTemporaryFile(
+            dir=self.weights_dir, prefix=f".{self.model_name}.", suffix=".tmp", delete=False
+        ) as temporary:
+            partial = Path(temporary.name)
+        try:
+            urllib.request.urlretrieve(url, partial, _progress)
+            if partial.stat().st_size == 0:
+                raise OSError(f"Download returned empty weights for {self.model_name}")
+            os.replace(partial, self.weights_path)
+        finally:
+            partial.unlink(missing_ok=True)
 
+        print("\n[Kira] Weights download complete!")
         return self.weights_path
 
     def _load_model(self):
@@ -206,9 +224,11 @@ class MangaUpscaler:
                 output = cv2.resize(output, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
         if output_path.suffix.lower() in ('.jpg', '.jpeg'):
-            cv2.imwrite(str(output_path), output, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            written = cv2.imwrite(str(output_path), output, [cv2.IMWRITE_JPEG_QUALITY, 95])
         else:
-            cv2.imwrite(str(output_path), output)
+            written = cv2.imwrite(str(output_path), output)
+        if not written:
+            raise OSError(f"Failed to write upscaled image to {output_path}")
         return output_path
 
 
