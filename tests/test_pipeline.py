@@ -37,7 +37,8 @@ def _make_cbz(tmp_path: Path, title: str, n_pages: int) -> Path:
     return cbz_input
 
 
-def test_manga_pipeline_end_to_end():
+@pytest.mark.parametrize("format_requested, status", [("CBZ", "ok"), ("EPUB", "fallback")])
+def test_manga_pipeline_end_to_end(format_requested, status):
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         cbz_input = _make_cbz(tmp_path, "OnePiece_Ch01", 2)
@@ -51,14 +52,16 @@ def test_manga_pipeline_end_to_end():
             tile=400,
             device="cpu",
             kindle_profile="KPW5",
-            output_format="CBZ"
+            output_format=format_requested
         )
 
+        pipeline.converter.kcc_bin = None
         stats = pipeline.process_item(cbz_input, out_dir)
         assert stats['title'] == "OnePiece_Ch01"
         assert stats['pages'] == 2
         assert Path(stats['output']).exists()
-        assert stats['status'] == 'fallback'
+        assert Path(stats['output']).suffix == '.cbz'
+        assert stats['status'] == status
 
 
 def test_manga_pipeline_concurrent_workers():

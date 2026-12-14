@@ -39,6 +39,10 @@ um EPUB. As opções de crop do KCC continuam independentes do canvas.
 
 ---
 
+Um CBZ pedido diretamente com `kira process -f CBZ` aparece como `OK` na
+tabela de resultados. A indicação `FALLBACK CBZ` identifica uma saída CBZ
+gerada no lugar do formato solicitado.
+
 ### Auditoria visual offline
 
 `kira audit` inspeciona a ordem de leitura (OPF spine) e as imagens ligadas no
