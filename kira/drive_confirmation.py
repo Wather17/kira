@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 from kira.resume import ResumeError
+from kira.utils import is_colab
+
+
+DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 
 
 class DriveConfirmationError(ResumeError):
@@ -27,6 +32,9 @@ class GoogleDriveVerifier:
         service: Any = None,
         *,
         service_factory: Optional[Callable[[], Any]] = None,
+        credentials: Any = None,
+        credentials_provider: Optional[Callable[[Sequence[str]], Any]] = None,
+        credentials_path: Optional[Path] = None,
         retries: int = 2,
         retry_delay: float = 0.05,
     ):
@@ -34,6 +42,9 @@ class GoogleDriveVerifier:
             raise ValueError("retries must be non-negative")
         self._service = service
         self._service_factory = service_factory
+        self._credentials = credentials
+        self._credentials_provider = credentials_provider
+        self._credentials_path = Path(credentials_path).expanduser() if credentials_path else None
         self.retries = retries
         self.retry_delay = retry_delay
 
@@ -42,6 +53,21 @@ class GoogleDriveVerifier:
             if self._service_factory is not None:
                 self._service = self._service_factory()
             else:
+                credentials_path = self._credentials_path or os.environ.get(
+                    "GOOGLE_APPLICATION_CREDENTIALS"
+                )
+                in_colab = is_colab()
+                if (
+                    self._credentials is None
+                    and self._credentials_provider is None
+                    and not credentials_path
+                    and not in_colab
+                ):
+                    raise DriveConfirmationError(
+                        "No explicit Google API credentials are configured. A mounted Drive or VM metadata identity is not used. "
+                        "Pass --drive-credentials PATH or set GOOGLE_APPLICATION_CREDENTIALS to an authorized-user credentials file "
+                        f"with {DRIVE_READONLY_SCOPE}."
+                    )
                 try:
                     import google.auth
                     from googleapiclient.discovery import build
@@ -49,13 +75,57 @@ class GoogleDriveVerifier:
                     raise DriveConfirmationError(
                         "Drive confirmation requires google-auth and google-api-python-client"
                     ) from exc
-                credentials, _ = google.auth.default(
-                    scopes=["https://www.googleapis.com/auth/drive.readonly"]
-                )
+                credentials = self._credentials
+                if credentials is None and self._credentials_provider is not None:
+                    credentials = self._credentials_provider([DRIVE_READONLY_SCOPE])
+                if credentials is None:
+                    if credentials_path:
+                        try:
+                            credentials, _ = google.auth.load_credentials_from_file(
+                                str(credentials_path), scopes=[DRIVE_READONLY_SCOPE]
+                            )
+                        except Exception as exc:
+                            raise DriveConfirmationError(
+                                f"Could not load the explicitly configured Google credentials file {credentials_path!r}: {exc}"
+                            ) from exc
+                    elif in_colab:
+                        try:
+                            from google.colab import auth
+
+                            # Drive mount authorization and API credentials are separate.
+                            # This supported helper requests explicit user authorization
+                            # only when --confirm-drive is enabled.
+                            auth.authenticate_user(clear_output=False)
+                            credentials, _ = google.auth.default(scopes=[DRIVE_READONLY_SCOPE])
+                            if credentials.__class__.__module__.startswith("google.auth.compute_engine"):
+                                raise DriveConfirmationError(
+                                    "Colab authentication resolved to VM metadata credentials instead of user OAuth; refusing that identity."
+                                )
+                        except Exception as exc:
+                            raise DriveConfirmationError(
+                                "Colab Drive API authorization failed or was not completed. "
+                                "The Drive mount alone is insufficient; authorize Drive API access in the Colab consent flow, then retry. "
+                                f"Details: {exc}"
+                            ) from exc
+                if credentials is None:
+                    raise DriveConfirmationError(
+                        "The configured Google credentials provider returned no credentials."
+                    )
                 self._service = build(
                     "drive", "v3", credentials=credentials, cache_discovery=False
                 )
         return self._service
+
+    def prepare(self) -> None:
+        """Acquire explicit credentials and verify Drive API access before processing."""
+        service = self._get_service()
+        try:
+            self._request(service.files().get(fileId="root", fields="id"))
+        except DriveConfirmationError as exc:
+            raise DriveConfirmationError(
+                "Drive API preflight failed. Check that the Google consent was completed and that the account grants Drive read access. "
+                f"Details: {exc}"
+            ) from exc
 
     def _request(self, request: Any) -> Any:
         for attempt in range(self.retries + 1):

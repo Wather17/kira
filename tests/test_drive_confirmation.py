@@ -1,10 +1,12 @@
 import hashlib
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
 
-from kira.drive_confirmation import DriveConfirmationError, GoogleDriveVerifier
+from kira.drive_confirmation import DRIVE_READONLY_SCOPE, DriveConfirmationError, GoogleDriveVerifier
 
 
 class Request:
@@ -120,3 +122,108 @@ def test_rejects_remote_manifest_confirmation_that_does_not_match_local_checkpoi
 
     with pytest.raises(DriveConfirmationError, match="matching confirmation checkpoint"):
         verifier.confirm_unit(output, item_id, record)
+
+
+def _install_fake_google_auth(monkeypatch, events, *, credentials, service):
+    google = types.ModuleType("google")
+    google.__path__ = []
+    auth = types.ModuleType("google.auth")
+    auth.default = lambda scopes: (events.append(("default", scopes)) or credentials, "fake-project")
+    auth.load_credentials_from_file = lambda path, scopes: (
+        events.append(("load", path, scopes)) or credentials, "fake-project"
+    )
+    google.auth = auth
+
+    colab = types.ModuleType("google.colab")
+    colab.__path__ = []
+    colab_auth = types.ModuleType("google.colab.auth")
+    colab_auth.authenticate_user = lambda clear_output=False: events.append(("authenticate", clear_output))
+    colab.auth = colab_auth
+
+    api_client = types.ModuleType("googleapiclient")
+    api_client.__path__ = []
+    discovery = types.ModuleType("googleapiclient.discovery")
+    discovery.build = lambda api, version, credentials, cache_discovery: (
+        events.append(("build", api, version, credentials, cache_discovery)) or service
+    )
+    api_client.discovery = discovery
+
+    for name, module in {
+        "google": google,
+        "google.auth": auth,
+        "google.colab": colab,
+        "google.colab.auth": colab_auth,
+        "googleapiclient": api_client,
+        "googleapiclient.discovery": discovery,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+class RootFiles:
+    def __init__(self, events):
+        self.events = events
+
+    def get(self, fileId, fields):
+        return Request(lambda: self.events.append(("root", fileId, fields)) or {"id": "root"})
+
+
+class RootService:
+    def __init__(self, events):
+        self._files = RootFiles(events)
+
+    def files(self):
+        return self._files
+
+
+def test_colab_flow_authenticates_user_before_adc_and_drive_api_preflight(monkeypatch):
+    events = []
+    credentials = object()
+    service = RootService(events)
+    _install_fake_google_auth(monkeypatch, events, credentials=credentials, service=service)
+    monkeypatch.setattr("kira.drive_confirmation.is_colab", lambda: True)
+
+    GoogleDriveVerifier().prepare()
+
+    assert events == [
+        ("authenticate", False),
+        ("default", [DRIVE_READONLY_SCOPE]),
+        ("build", "drive", "v3", credentials, False),
+        ("root", "root", "id"),
+    ]
+
+
+def test_colab_refuses_metadata_server_credentials_even_after_auth_helper(monkeypatch):
+    events = []
+    metadata_credentials = type(
+        "Credentials", (), {"__module__": "google.auth.compute_engine.credentials"}
+    )()
+    _install_fake_google_auth(
+        monkeypatch, events, credentials=metadata_credentials, service=RootService(events)
+    )
+    monkeypatch.setattr("kira.drive_confirmation.is_colab", lambda: True)
+
+    with pytest.raises(DriveConfirmationError, match="refusing that identity"):
+        GoogleDriveVerifier().prepare()
+
+
+def test_non_colab_does_not_fall_back_to_vm_metadata_credentials(monkeypatch):
+    monkeypatch.setattr("kira.drive_confirmation.is_colab", lambda: False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+
+    with pytest.raises(DriveConfirmationError, match="VM metadata identity is not used"):
+        GoogleDriveVerifier().prepare()
+
+
+def test_explicit_credentials_path_uses_readonly_scope(monkeypatch, tmp_path):
+    events = []
+    credentials = object()
+    service = RootService(events)
+    _install_fake_google_auth(monkeypatch, events, credentials=credentials, service=service)
+    monkeypatch.setattr("kira.drive_confirmation.is_colab", lambda: False)
+    credentials_file = tmp_path / "adc.json"
+    credentials_file.write_text("synthetic credentials file")
+
+    GoogleDriveVerifier(credentials_path=credentials_file).prepare()
+
+    assert events[0] == ("load", str(credentials_file), [DRIVE_READONLY_SCOPE])
+    assert events[1] == ("build", "drive", "v3", credentials, False)
