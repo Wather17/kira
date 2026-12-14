@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import zipfile
 import contextlib
+import threading
+from contextlib import ExitStack
 
 from pathlib import Path
 from typing import List, Union
@@ -14,22 +16,33 @@ SUPPORTED_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff')
 SUPPORTED_ARCHIVE_EXTS = ('.cbz', '.zip', '.cbr', '.rar')
 
 
+_SUPPRESS_LOCK = threading.Lock()
+_SUPPRESS_DEPTH = 0
+_SUPPRESS_STREAMS = ExitStack()
+
+
 @contextlib.contextmanager
 def suppress_stdout_stderr(enabled: bool = True):
-    """Suppress stdout and stderr at Python level when enabled (useful for noisy libraries like Real-ESRGAN)."""
+    """Suppress Python output until all overlapping enabled contexts exit."""
+    global _SUPPRESS_DEPTH
     if not enabled:
         yield
         return
-    with open(os.devnull, 'w') as devnull:
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        try:
-            sys.stdout = devnull
-            sys.stderr = devnull
-            yield
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
+
+    with _SUPPRESS_LOCK:
+        if _SUPPRESS_DEPTH == 0:
+            devnull = _SUPPRESS_STREAMS.enter_context(open(os.devnull, 'w'))
+            _SUPPRESS_STREAMS.enter_context(contextlib.redirect_stdout(devnull))
+            _SUPPRESS_STREAMS.enter_context(contextlib.redirect_stderr(devnull))
+        _SUPPRESS_DEPTH += 1
+
+    try:
+        yield
+    finally:
+        with _SUPPRESS_LOCK:
+            _SUPPRESS_DEPTH -= 1
+            if _SUPPRESS_DEPTH == 0:
+                _SUPPRESS_STREAMS.close()
 
 
 def is_colab() -> bool:

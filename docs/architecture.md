@@ -78,6 +78,8 @@ flowchart TD
 - **Inferência em FP16 (Half-Precision)**: Em GPUs modernas (NVIDIA T4, L4, A100, RTX), o uso de ponto flutuante de 16 bits dobra a velocidade de inferência e reduz pela metade o consumo de VRAM sem perda perceptível de qualidade para ilustrações em preto e branco.
 - **Downscale Inteligente para e-Ink**: Telas de Kindle possuem resoluções entre 1072x1448 (Paperwhite 3/4) e 1236x1648 (Paperwhite 5). Escalar uma imagem para 8K geraria arquivos gigantescos e lentos para o processador do Kindle. O Kira redimensiona proporcionalmente para o limite ideal da tela (`max_dimension=2400px`).
 
+Os workers podem ler e gravar páginas em paralelo. A inferência é serializada por instância do Real-ESRGAN, pois o modelo reutiliza buffers entre chamadas. Se capítulos diferentes repetirem nomes de página, o upscale prefixa os arquivos com sua posição para preservar a ordem na conversão.
+
 ### 2.3. Conformidade Comercial para Kindle ([`kira/metadata.py`](file:///home/henrique/projetos/kira/kira/metadata.py) e [`kira/converter.py`](file:///home/henrique/projetos/kira/kira/converter.py))
 - **`ComicInfo.xml`**: O padrão universal de metadados para quadrinhos é gerado com tags essenciais:
   - `<Manga>YesAndRightToLeft</Manga>`: Faz o Kindle abrir da direita para a esquerda.

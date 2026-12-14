@@ -93,3 +93,35 @@ def test_suppress_stdout_stderr(capsys):
     captured = capsys.readouterr()
     assert "Tile visible" in captured.out
 
+
+
+def test_suppression_restores_streams_when_threads_exit_out_of_order():
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from kira.utils import suppress_stdout_stderr
+
+    original = sys.stdout, sys.stderr
+    first_entered, second_entered, first_exited = Event(), Event(), Event()
+
+    def first():
+        with suppress_stdout_stderr():
+            first_entered.set()
+            assert second_entered.wait(5)
+        first_exited.set()
+
+    def second():
+        assert first_entered.wait(5)
+        with suppress_stdout_stderr():
+            second_entered.set()
+            assert first_exited.wait(5)
+            assert not sys.stdout.closed
+            assert not sys.stderr.closed
+
+    with ThreadPoolExecutor(2) as executor:
+        futures = [executor.submit(worker) for worker in (first, second)]
+        for future in futures:
+            future.result()
+
+    assert (sys.stdout, sys.stderr) == original
+    assert all(not stream.closed for stream in original)

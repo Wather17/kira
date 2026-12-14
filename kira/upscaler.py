@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import List, Optional, Union
@@ -8,7 +9,7 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
-from kira.utils import suppress_stdout_stderr
+from kira.utils import natural_sort_filenames, suppress_stdout_stderr
 
 try:
     import torch
@@ -96,6 +97,7 @@ class MangaUpscaler:
         self.weights_path = self.weights_dir / f"{self.model_name}.pth"
 
         self.upscaler = None
+        self._enhance_lock = threading.Lock()
 
     def download_weights_if_needed(self) -> Path:
         """Download Real-ESRGAN model weights if not present locally."""
@@ -166,7 +168,8 @@ class MangaUpscaler:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._load_model()
+        with self._enhance_lock:
+            self._load_model()
 
         # Read image using OpenCV
         img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
@@ -181,7 +184,7 @@ class MangaUpscaler:
             output = cv2.resize(img, (w * self.scale, h * self.scale), interpolation=cv2.INTER_LANCZOS4)
         else:
             try:
-                with suppress_stdout_stderr(enabled=not self.verbose):
+                with self._enhance_lock, suppress_stdout_stderr(enabled=not self.verbose):
                     output, _ = self.upscaler.enhance(img, outscale=self.scale)
             except Exception as ex:
                 print(f"[Kira Warning] Real-ESRGAN enhance failed for {input_path.name}: {ex}. Using Lanczos.")
@@ -217,34 +220,37 @@ class MangaUpscaler:
             return []
 
         # Pre-load model once before threads start
-        self._load_model()
+        with self._enhance_lock:
+            self._load_model()
 
         print(f"[Kira] Processing {len(image_paths)} pages using {self.model_name} (Device: {self.device_str}, FP16: {self.half}, Workers: {self.workers})...")
         results: List[Optional[Path]] = [None] * len(image_paths)
 
+        names = [path.name for path in image_paths]
+        if len({name.casefold() for name in names}) != len(names) or names != natural_sort_filenames(names):
+            # Flattening nested chapters must preserve the order KCC and CBZ will read.
+            names = [
+                name if index == 1 and Path(name).stem == "0000_cover"
+                else f"{index:04d}_{name}"
+                for index, name in enumerate(names, 1)
+            ]
+        destinations = [output_dir / name for name in names]
+
         if self.workers <= 1:
             for idx, img_path in enumerate(tqdm(image_paths, desc="Upscaling Manga Pages", unit="page")):
-                out_file = output_dir / img_path.name
+                out_file = destinations[idx]
                 results[idx] = self.upscale_image(img_path, out_file)
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed
-            import threading
 
-            pbar = tqdm(total=len(image_paths), desc="Upscaling Manga Pages (Concurrent)", unit="page")
-            lock = threading.Lock()
-
-            def _process_one(index: int, img_p: Path) -> tuple[int, Path]:
-                out_f = output_dir / img_p.name
-                res_path = self.upscale_image(img_p, out_f)
-                with lock:
-                    pbar.update(1)
-                return index, res_path
-
-            with ThreadPoolExecutor(max_workers=self.workers) as executor:
-                futures = [executor.submit(_process_one, i, p) for i, p in enumerate(image_paths)]
-                for fut in as_completed(futures):
-                    idx, res_path = fut.result()
-                    results[idx] = res_path
-            pbar.close()
+            with tqdm(total=len(image_paths), desc="Upscaling Manga Pages (Concurrent)", unit="page") as pbar:
+                with ThreadPoolExecutor(max_workers=self.workers) as executor:
+                    futures = {
+                        executor.submit(self.upscale_image, path, destinations[i]): i
+                        for i, path in enumerate(image_paths)
+                    }
+                    for future in as_completed(futures):
+                        results[futures[future]] = future.result()
+                        pbar.update(1)
 
         return [r for r in results if r is not None]
