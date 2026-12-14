@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -48,7 +49,7 @@ class PageResult:
 def _safe_member(path: str) -> str:
     normalized = path.replace("\\", "/")
     pure = PurePosixPath(posixpath.normpath(normalized))
-    if pure.is_absolute() or pure.parts[0] == "..":
+    if not pure.parts or pure.is_absolute() or pure.parts[0] == "..":
         raise AuditError(f"EPUB contains an unsafe path: {path}")
     return str(pure)
 
@@ -105,21 +106,37 @@ def _images(path: Optional[Path]) -> list[Path]:
         return []
     path = Path(path)
     if path.is_dir():
-        return sorted((p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES), key=lambda p: p.as_posix().casefold())
+        return sorted(
+            (p.relative_to(path) for p in path.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES),
+            key=lambda p: p.as_posix().casefold(),
+        )
     if path.suffix.lower() in {".cbz", ".zip"}:
-        # Read archives separately in _source_bytes; names here preserve archive order.
         with zipfile.ZipFile(path) as archive:
-            return [Path(info.filename) for info in archive.infolist() if not info.is_dir() and Path(info.filename).suffix.lower() in IMAGE_SUFFIXES]
+            members = (Path(info.filename) for info in archive.infolist() if not info.is_dir())
+            return list(dict.fromkeys(p for p in members if p.suffix.lower() in IMAGE_SUFFIXES))
     if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
         return [path]
     raise AuditError(f"Unsupported or missing image source: {path}")
 
 
-def _source_bytes(path: Path, member: Path) -> bytes:
-    if path.is_dir() or (path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES):
-        return (path / member).read_bytes() if path.is_dir() else path.read_bytes()
-    with zipfile.ZipFile(path) as archive:
+def _source_bytes(path: Path, member: Path, archive: Optional[zipfile.ZipFile] = None) -> bytes:
+    if archive is not None:
         return archive.read(member.as_posix())
+    if path.is_dir():
+        return (path / member).read_bytes()
+    return path.read_bytes()
+
+
+def _read_source_images(path: Path, members: list[Path]):
+    archive = zipfile.ZipFile(path) if not path.is_dir() and path.suffix.lower() in {".cbz", ".zip"} else nullcontext()
+    with archive as opened:
+        for member in members:
+            try:
+                image = _open_image(_source_bytes(path, member, opened))
+            except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile, Image.DecompressionBombError):
+                continue
+            with image:
+                yield member.as_posix(), image
 
 
 def _open_image(data: bytes) -> Image.Image:
@@ -218,6 +235,27 @@ def _render_preview(epub_path: Path, spine: list[str], image_map: dict[str, str]
     return {"status": "approximate", "warning": "Browser rendering is not Kindle firmware or Send to Kindle emulation", "viewport": [width, height], "captures": captures, "contact_sheet": "contact_sheet.png"}
 
 
+def _match_spreads(source: Image.Image, targets: dict[int, Image.Image]):
+    """Find adjacent pages that together resemble a wide source image."""
+    for idx, left in targets.items():
+        right = targets.get(idx + 1)
+        if right is None:
+            continue
+        height = max(left.height, right.height)
+        left = left.resize((max(1, round(left.width * height / left.height)), height), Image.Resampling.LANCZOS)
+        right = right.resize((max(1, round(right.width * height / right.height)), height), Image.Resampling.LANCZOS)
+        combined = Image.new("RGB", (left.width + right.width, height), "white")
+        combined.paste(left, (0, 0))
+        combined.paste(right, (left.width, 0))
+        reverse = Image.new("RGB", combined.size, "white")
+        reverse.paste(right, (0, 0))
+        reverse.paste(left, (right.width, 0))
+        score = min(_compare(source, order)[0]["normalized_mae"] for order in (combined, reverse))
+        aspect = source.width / source.height
+        if abs(combined.width / combined.height - aspect) < aspect * 0.18 and score < 0.16:
+            yield idx, score
+
+
 def audit_epub(epub_path: Path, output_dir: Path, source_path: Optional[Path] = None, upscaled_path: Optional[Path] = None, profile: str = "K11", render: bool = True, baseline_path: Optional[Path] = None) -> dict:
     epub_path, output_dir = Path(epub_path), Path(output_dir)
     if profile.upper() != "K11":
@@ -225,7 +263,8 @@ def audit_epub(epub_path: Path, output_dir: Path, source_path: Optional[Path] = 
     if not epub_path.is_file():
         raise AuditError(f"EPUB not found: {epub_path}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    sources = _images(upscaled_path or source_path)
+    comparison_path = Path(upscaled_path or source_path) if (upscaled_path or source_path) else None
+    sources = _images(comparison_path)
     if upscaled_path and source_path:
         # Stage linkage is currently sequential; report both stages as explicit inputs.
         original_count = len(_images(source_path))
@@ -239,68 +278,59 @@ def audit_epub(epub_path: Path, output_dir: Path, source_path: Optional[Path] = 
         spine, image_names, image_map = _read_ordered_images(archive)
         if not image_names:
             raise AuditError("EPUB spine contains no linked page images; refusing to report a CBZ fallback as an audited EPUB")
-        source_path_for_bytes = Path(upscaled_path or source_path) if (upscaled_path or source_path) else None
-        spread_matches = {}
-        if sources and source_path_for_bytes is not None and len(image_names) > 1:
-            targets = [_open_image(archive.read(name)) for name in image_names]
-            wide_sources = []
-            for candidate in sources:
-                try:
-                    image = _open_image(_source_bytes(source_path_for_bytes, candidate))
-                    if image.width / image.height >= 1.35:
-                        wide_sources.append((candidate, image))
-                except Exception:
-                    continue
-            for source_name, source_image in wide_sources:
-                for idx in range(len(targets) - 1):
-                    left, right = targets[idx], targets[idx + 1]
-                    height = max(left.height, right.height)
-                    left = left.resize((max(1, round(left.width * height / left.height)), height), Image.Resampling.LANCZOS)
-                    right = right.resize((max(1, round(right.width * height / right.height)), height), Image.Resampling.LANCZOS)
-                    combined = Image.new("RGB", (left.width + right.width, height), "white")
-                    combined.paste(left, (0, 0)); combined.paste(right, (left.width, 0))
-                    reverse = Image.new("RGB", combined.size, "white")
-                    reverse.paste(right, (0, 0)); reverse.paste(left, (right.width, 0))
-                    candidates = [_compare(source_image, combined)[0]["normalized_mae"], _compare(source_image, reverse)[0]["normalized_mae"]]
-                    score = min(candidates)
-                    aspect_delta = abs((combined.width / combined.height) - (source_image.width / source_image.height))
-                    if aspect_delta < source_image.width / source_image.height * 0.18 and score < 0.16:
-                        spread_matches[idx] = (source_name.as_posix(), source_image.size, score)
-                        spread_matches[idx + 1] = (source_name.as_posix(), source_image.size, score)
+        targets: dict[int, Image.Image] = {}
         for index, name in enumerate(image_names, 1):
-            findings, metrics, source_name, source_size, source_count = [], {}, None, None, 0
             try:
-                target = _open_image(archive.read(name))
+                data = archive.read(name)
+                target = _open_image(data)
             except Exception as exc:
                 pages.append(PageResult(index, None, name, 0, (0, 0), None, "fail", [f"invalid_image: {exc}"], {}))
                 continue
-            digest = hashlib.sha256(archive.read(name)).hexdigest()
-            metrics["sha256"] = digest
-            if index - 1 in spread_matches:
-                source_name, source_size, score = spread_matches[index - 1]
-                source_count = 2
-                metrics.update({"normalized_mae": score, "spread_pair": [index - 1, index]})
-                findings.append("matched_as_lossless_spread_split")
-            elif sources and source_path_for_bytes is not None:
-                # Handle correct 1:N spread splits by comparing each target against the best source candidate.
-                scored = []
-                for candidate in sources:
-                    try:
-                        img = _open_image(_source_bytes(source_path_for_bytes, candidate))
-                        score, flags = _compare(img, target)
-                        scored.append((score["normalized_mae"], candidate, img, score, flags))
-                    except Exception:
+            metrics = {"sha256": hashlib.sha256(data).hexdigest()}
+            pages.append(PageResult(index, None, name, 0, target.size, None, "not_compared", [], metrics))
+            if sources:
+                targets[index] = target
+            else:
+                target.close()
+
+        # Keep EPUB targets for comparison, then decode and release each source once.
+        # Retain only the best full-resolution score per page.
+        spread_matches = {}
+        if comparison_path is not None and targets:
+            for source_name, source in _read_source_images(comparison_path, sources):
+                if source.width / source.height >= 1.35:
+                    for first, score in _match_spreads(source, targets):
+                        match = source_name, source.size, score, [first, first + 1]
+                        spread_matches[first] = spread_matches[first + 1] = match
+                for index, target in targets.items():
+                    page = pages[index - 1]
+                    score, flags = _compare(source, target)
+                    if page.source_count and score["normalized_mae"] >= page.metrics["normalized_mae"]:
                         continue
-                if scored:
-                    _, candidate, img, score, flags = min(scored, key=lambda row: row[0])
-                    source_name, source_size, source_count = candidate.as_posix(), img.size, 1
-                    metrics.update(score)
-                    # Only flag dramatic losses; report the metric for human review.
+                    page.source = source_name
+                    page.source_size = source.size
+                    page.source_count = 1
+                    page.metrics.update(score)
+                    page.findings = flags
                     if score["normalized_mae"] > 0.45:
-                        findings.append("high_visual_difference")
-                    findings.extend(flags)
-            status = "suspect" if findings else ("pass" if source_path_for_bytes else "not_compared")
-            pages.append(PageResult(index, source_name, name, source_count, target.size, source_size, status, sorted(set(findings)), metrics))
+                        page.findings.append("high_visual_difference")
+
+        for target in targets.values():
+            target.close()
+
+        for page in pages:
+            if page.status == "fail":
+                continue
+            if page.index in spread_matches:
+                page.source, page.source_size, score, pair = spread_matches[page.index]
+                page.source_count = 2
+                page.metrics = {"sha256": page.metrics["sha256"], "normalized_mae": score, "spread_pair": pair}
+                page.findings = ["matched_as_lossless_spread_split"]
+            if page.source_count:
+                page.status = "suspect" if page.findings else "pass"
+                page.findings = sorted(set(page.findings))
+            elif comparison_path is not None:
+                page.findings = ["source_comparison_unavailable"]
     renderer = _render_preview(epub_path, spine, image_map, output_dir, 1072, 1448) if render else {"status": "not_requested", "captures": []}
     report = {"schema_version": 1, "profile": profile.upper(), "epub": str(epub_path.resolve()), "epub_sha256": hashlib.sha256(epub_path.read_bytes()).hexdigest(), "source_count": len(sources), "original_source_count": original_count, "spine_documents": spine, "page_count": len(pages), "pages": [asdict(page) for page in pages], "preview": renderer, "limitations": ["Browser preview is approximate and does not emulate Kindle firmware or Send to Kindle.", "Automatic image correspondence is heuristic; spread splits and uncertain matches must be reviewed."]}
     if baseline_path:

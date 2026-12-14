@@ -55,7 +55,9 @@ diferença visual. A folha de contato é salva como `contact_sheet.png`, junto
 das capturas individuais.
 
 As entradas original e pós-upscale são opcionais. Sem elas, o relatório valida
-a estrutura do EPUB, mas marca as páginas como `not_compared`. A comparação e
+a estrutura do EPUB, mas marca as páginas como `not_compared`. Se o diretório ou
+arquivo de origem foi informado mas nenhuma imagem pôde ser comparada, o
+relatório inclui o motivo `source_comparison_unavailable`. A comparação e
 a correspondência entre imagens são heurísticas; revise suspeitas e a origem
 indicada, especialmente quando o KCC divide páginas duplas. Fallback CBZ ou
 EPUB sem imagens vinculadas pela spine não é reportado como aprovação.
