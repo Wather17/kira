@@ -47,6 +47,9 @@ def _build_remote_script_code(
     chapters_per_volume: int = 0,
     allow_estimated_fallback: bool = False,
     resume: bool = False,
+    confirm_drive: bool = False,
+    drive_credentials: Optional[str] = None,
+    drive_folder_id: Optional[str] = None,
     zip_batch: bool = False,
     parallel_volumes: Union[int, str] = "auto",
     gpu_concurrency: Union[int, str] = "auto",
@@ -72,6 +75,7 @@ def _build_remote_script_code(
         high_vram_pct=float(vram_high_watermark),
         low_vram_pct=float(vram_low_watermark),
     )
+    package_extras = "kcc,drive" if confirm_drive else "kcc"
     return f"""
 import os, sys, subprocess
 from pathlib import Path
@@ -109,7 +113,7 @@ print('[Remote Colab Worker] Installing system packages & latest Kira...')
 for system_command in {COLAB_SYSTEM_COMMANDS!r}:
     subprocess.run(list(system_command), check=True)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-q',
-                'kira-manga[kcc] @ git+https://github.com/Wather17/kira.git'], check=True)
+                'kira-manga[{package_extras}] @ git+https://github.com/Wather17/kira.git'], check=True)
 
 input_path = {json.dumps(input_path)}
 output_dir = {json.dumps(output_dir)}
@@ -137,6 +141,9 @@ volume_mapping = {volume_mapping!r}
 chapters_per_volume = {chapters_per_volume!r}
 allow_estimated_fallback = {allow_estimated_fallback!r}
 resume = {resume!r}
+confirm_drive = {confirm_drive!r}
+drive_credentials = {drive_credentials!r}
+drive_folder_id = {drive_folder_id!r}
 zip_batch = {zip_batch!r}
 parallel_volumes = {json.dumps(str(parsed_parallel))}
 gpu_concurrency = {json.dumps(str(parsed_gpu_concurrency))}
@@ -194,6 +201,12 @@ try:
         command.append('--dry-run')
     if resume:
         command.append('--resume')
+    if confirm_drive:
+        command.append('--confirm-drive')
+    if drive_credentials:
+        command.extend(['--drive-credentials', drive_credentials])
+    if drive_folder_id:
+        command.extend(['--drive-folder-id', drive_folder_id])
     if zip_batch:
         command.append('--zip-batch')
     res = subprocess.run(
@@ -231,6 +244,9 @@ def run_pipeline_on_colab(
     chapters_per_volume: int = 0,
     allow_estimated_fallback: bool = False,
     resume: bool = False,
+    confirm_drive: bool = False,
+    drive_credentials: Optional[str] = None,
+    drive_folder_id: Optional[str] = None,
     zip_batch: bool = False,
     parallel_volumes: Union[int, str] = "auto",
     gpu_concurrency: Union[int, str] = "auto",
@@ -310,7 +326,10 @@ def run_pipeline_on_colab(
             volume_mapping=volume_mapping,
             chapters_per_volume=chapters_per_volume,
             allow_estimated_fallback=allow_estimated_fallback,
-            resume=resume,
+            resume=resume or confirm_drive,
+            confirm_drive=confirm_drive,
+            drive_credentials=drive_credentials,
+            drive_folder_id=drive_folder_id,
             zip_batch=zip_batch,
             parallel_volumes=parsed_parallel,
             gpu_concurrency=parsed_gpu_concurrency,

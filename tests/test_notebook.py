@@ -38,6 +38,9 @@ ALL_NOTEBOOK_PARAMETERS = (
     "Dry_Run",
     "Strict_Chapters",
     "Resume_Progress",
+    "Confirm_Drive_Persistence",
+    "Drive_Credentials_File",
+    "Drive_Folder_ID",
     "Size_Guard_Mode",
     "Max_EPUB_MB",
     "Keep_Upscaled_CBZ",
@@ -99,7 +102,7 @@ def test_notebook_has_one_canonical_pipeline_configuration():
     assert len(config_cells) == 1
     source = config_cells[0]
     assert source.count("process_directory(") == 1
-    assert len(ALL_NOTEBOOK_PARAMETERS) == 36
+    assert len(ALL_NOTEBOOK_PARAMETERS) == 39
     for parameter in ALL_NOTEBOOK_PARAMETERS:
         assert parameter in source
 
@@ -119,7 +122,13 @@ def test_notebook_configuration_matches_cli_choices():
     assert "Canvas_Top_Margin = 2.0" in source
     assert "Canvas_Bottom_Margin = 2.0" in source
     assert "AZW3" in source and "MOBI" in source
-    assert "resume=Resume_Progress" in source
+    assert "Confirm_Drive_Persistence = False" in source
+    assert "GoogleDriveVerifier(credentials_path=" in source
+    assert "Drive_Credentials_File" in source
+    assert "Drive_Folder_ID" in source
+    assert "remote_verifier.prepare()" in source
+    assert "credenciais ADC explicitamente no runtime" in source
+    assert "resume=Resume_Progress or Confirm_Drive_Persistence" in source
     assert "zip_batch=Create_Batch_Zip" in source
     assert 'Auto_Merge_Mode = "official" #@param ["official", "chunks", "off_chapters", "off_single"]' in source
     assert "auto_merge_mode=Auto_Merge_Mode" in source
@@ -273,6 +282,9 @@ def test_notebook_form_has_seven_sections_placeholders_and_inline_help():
         "Dry_Run",
         "Strict_Chapters",
         "Resume_Progress",
+        "Confirm_Drive_Persistence",
+        "Drive_Credentials_File",
+        "Drive_Folder_ID",
         "Size_Guard_Mode",
         "Max_EPUB_MB",
         "Keep_Upscaled_CBZ",
