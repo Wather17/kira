@@ -417,3 +417,277 @@ def test_auto_levels_is_opt_in_on_smart_skipped_pages(tmp_path, grayscale):
     with Image.open(output) as image:
         assert image.mode == ("L" if grayscale else "RGB")
         assert image.convert("L").getextrema() == (0, 255)
+
+
+class _FakeTensor:
+    """Minimal numpy-backed tensor stub for testing _TiledSpandrelRunner offline."""
+
+    def __init__(self, array: np.ndarray, dtype=np.float32, device="cpu"):
+        self.array = np.asarray(array, dtype=dtype)
+        self.dtype = dtype
+        self.device = device
+
+    def unsqueeze(self, axis: int):
+        return _FakeTensor(np.expand_dims(self.array, axis=axis), dtype=self.dtype, device=self.device)
+
+    def squeeze(self, axis: int):
+        return _FakeTensor(np.squeeze(self.array, axis=axis), dtype=self.dtype, device=self.device)
+
+    def to(self, device=None, dtype=None):
+        new_dtype = self.dtype if dtype is None else dtype
+        new_device = self.device if device is None else str(device)
+        return _FakeTensor(self.array, dtype=new_dtype, device=new_device)
+
+    def float(self):
+        return _FakeTensor(self.array, dtype=np.float32, device=self.device)
+
+    def clamp(self, lo: float, hi: float):
+        return _FakeTensor(np.clip(self.array, lo, hi), dtype=self.dtype, device=self.device)
+
+    def cpu(self):
+        return _FakeTensor(self.array, dtype=self.dtype, device="cpu")
+
+    def numpy(self):
+        return self.array.copy()
+
+
+def _make_fake_torch():
+    from contextlib import nullcontext
+
+    return SimpleNamespace(
+        float16=np.float16,
+        float32=np.float32,
+        device=lambda name: str(name),
+        from_numpy=lambda arr: _FakeTensor(arr, dtype=arr.dtype),
+        inference_mode=lambda: nullcontext(),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        cuda=SimpleNamespace(
+            is_available=lambda: False,
+            empty_cache=lambda: None,
+            amp=SimpleNamespace(autocast=lambda enabled=False: nullcontext()),
+            OutOfMemoryError=type("OutOfMemoryError", (RuntimeError,), {}),
+        ),
+    )
+
+
+@pytest.mark.parametrize("scale", [2, 4])
+def test_tiled_spandrel_runner_matches_full_inference_without_seams(monkeypatch, scale):
+    from kira import upscaler as module
+
+    monkeypatch.setattr(module, "torch", _make_fake_torch())
+
+    # Deterministic pixel-repeat model sensitive to exact neighbor/border alignment.
+    class FakeModel:
+        def __init__(self):
+            self.seen_dtypes = []
+            self.eval_called = False
+            self.mode = None
+
+        def eval(self):
+            self.eval_called = True
+            return self
+
+        def to(self, device):
+            return self
+
+        def half(self):
+            self.mode = "fp16"
+            return self
+
+        def float(self):
+            self.mode = "fp32"
+            return self
+
+        def __call__(self, x: _FakeTensor):
+            self.seen_dtypes.append(x.dtype)
+            arr = x.array
+            # Neighbor-sensitive horizontal blur kernel would differ if tile_pad is wrong.
+            out = np.repeat(np.repeat(arr, scale, axis=2), scale, axis=3)
+            # Blend slightly with previous pixel along width using reflect-padded edges.
+            shifted = np.pad(out, ((0, 0), (0, 0), (0, 0), (1, 0)), mode="edge")[:, :, :, :-1]
+            return _FakeTensor(0.5 * out + 0.5 * shifted, dtype=x.dtype, device=x.device)
+
+    rng = np.random.default_rng(42)
+    img = rng.integers(0, 256, size=(19, 23, 3), dtype=np.uint8)
+
+    desc_full = SimpleNamespace(model=FakeModel(), scale=scale)
+    desc_tiled = SimpleNamespace(model=FakeModel(), scale=scale)
+
+    full_runner = module._TiledSpandrelRunner(desc_full, tile=0, tile_pad=0, pre_pad=2, half=False, device="cpu")
+    tiled_runner = module._TiledSpandrelRunner(desc_tiled, tile=7, tile_pad=3, pre_pad=2, half=False, device="cpu")
+
+    full_out, _ = full_runner.enhance(img, outscale=scale)
+    tiled_out, _ = tiled_runner.enhance(img, outscale=scale)
+
+    assert full_out.shape == (19 * scale, 23 * scale, 3)
+    assert full_out.dtype == np.uint8
+    np.testing.assert_array_equal(tiled_out, full_out)
+    assert desc_tiled.model.eval_called is True
+    assert desc_tiled.model.mode == "fp32"
+
+    # Downscale via outscale != model_scale.
+    resized_out, _ = tiled_runner.enhance(img, outscale=1)
+    assert resized_out.shape == (19, 23, 3)
+
+    # CUDA + half=True activates FP16.
+    desc_cuda = SimpleNamespace(model=FakeModel(), scale=scale)
+    cuda_runner = module._TiledSpandrelRunner(desc_cuda, tile=10, tile_pad=2, half=True, device="cuda")
+    assert cuda_runner.half is True
+    assert desc_cuda.model.mode == "fp16"
+    cuda_runner.enhance(img, outscale=scale)
+    assert np.float16 in desc_cuda.model.seen_dtypes
+
+
+def test_load_model_prefers_spandrel_and_falls_back_to_realesrgan_then_lanczos(tmp_path, monkeypatch, capsys):
+    import sys
+    from kira import upscaler as module
+
+    monkeypatch.setattr(module, "torch", _make_fake_torch())
+    custom_weights = tmp_path / "manga_2x.safetensors"
+    custom_weights.write_bytes(b"fake-weights")
+
+    class FakeDescriptor:
+        def __init__(self):
+            self.scale = 2
+            self.model = SimpleNamespace(eval=lambda: None, to=lambda d: None, float=lambda: None)
+
+    fake_spandrel = SimpleNamespace(
+        ImageModelDescriptor=FakeDescriptor,
+        ModelLoader=lambda: SimpleNamespace(load_from_file=lambda path: FakeDescriptor()),
+    )
+    monkeypatch.setitem(sys.modules, "spandrel", fake_spandrel)
+
+    upscaler = MangaUpscaler(model_name="manga_2x", weights_path=custom_weights, device="cpu", scale=None)
+    upscaler._load_model()
+    assert upscaler.active_backend == "spandrel"
+    assert upscaler.scale == 2
+    assert isinstance(upscaler.upscaler, module._TiledSpandrelRunner)
+
+    # When spandrel fails, _load_model falls back to legacy RealESRGANer for catalog models.
+    broken_spandrel = SimpleNamespace(
+        ImageModelDescriptor=FakeDescriptor,
+        ModelLoader=lambda: SimpleNamespace(
+            load_from_file=lambda path: (_ for _ in ()).throw(RuntimeError("unsupported arch"))
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "spandrel", broken_spandrel)
+    legacy_weights = tmp_path / "weights" / "RealESRGAN_x4plus_anime_6B.pth"
+    legacy_weights.parent.mkdir()
+    legacy_weights.write_bytes(b"fake-realesrgan")
+
+    legacy_sentinel = SimpleNamespace(tile=400, enhance=lambda img, outscale: (img, None))
+    monkeypatch.setattr(
+        MangaUpscaler,
+        "_load_legacy_realesrgan",
+        lambda self: (setattr(self, "upscaler", legacy_sentinel), setattr(self, "active_backend", "realesrgan")),
+    )
+    u_legacy = MangaUpscaler(weights_dir=legacy_weights.parent, device="cpu")
+    u_legacy._load_model()
+    assert u_legacy.active_backend == "realesrgan"
+    assert u_legacy.upscaler is legacy_sentinel
+    assert "Falling back to legacy RealESRGANer" in capsys.readouterr().out
+
+    # When both spandrel and legacy fail, fall back to Lanczos ("FALLBACK").
+    monkeypatch.setattr(
+        MangaUpscaler,
+        "_load_legacy_realesrgan",
+        lambda self: (_ for _ in ()).throw(RuntimeError("basicsr broken")),
+    )
+    u_fallback = MangaUpscaler(weights_dir=legacy_weights.parent, device="cpu")
+    u_fallback._load_model()
+    assert u_fallback.active_backend == "fallback"
+    assert u_fallback.upscaler == "FALLBACK"
+
+
+def test_download_weights_validates_optional_sha256(tmp_path, monkeypatch):
+    import hashlib
+    from kira import upscaler as module
+
+    payload = b"verified-model-bytes"
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setitem(
+        module.MODEL_URLS,
+        "TestModel_2x",
+        {"url": "https://example.invalid/model.pth", "scale": 2, "net": "anime_6b", "sha256": valid_sha},
+    )
+
+    upscaler = MangaUpscaler(model_name="TestModel_2x", weights_dir=tmp_path / "weights")
+    assert upscaler.scale == 2
+
+    # Bad download is rejected and leaves no partial file.
+    monkeypatch.setattr(module.urllib.request, "urlretrieve", lambda url, dest, cb: dest.write_bytes(b"corrupt"))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        upscaler.download_weights_if_needed()
+    assert list(upscaler.weights_dir.iterdir()) == []
+
+    # Valid download succeeds and passes integrity check on reuse.
+    monkeypatch.setattr(module.urllib.request, "urlretrieve", lambda url, dest, cb: dest.write_bytes(payload))
+    assert upscaler.download_weights_if_needed() == upscaler.weights_path
+    assert upscaler.download_weights_if_needed() == upscaler.weights_path
+
+    # Corrupted existing file is rejected.
+    upscaler.weights_path.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="SHA-256 mismatch for existing weights"):
+        upscaler.download_weights_if_needed()
+
+
+def test_spandrel_runner_supports_oom_recovery_and_isolation(tmp_path, monkeypatch):
+    from kira import upscaler as module
+
+    fake_torch = _make_fake_torch()
+    monkeypatch.setattr(module, "torch", fake_torch)
+
+    custom_weights = tmp_path / "custom.safetensors"
+    custom_weights.write_bytes(b"weights")
+    governor = AdaptiveResourceGovernor(config=GovernorConfig(max_concurrency=2))
+
+    base = MangaUpscaler(
+        model_name="custom_2x",
+        weights_path=custom_weights,
+        backend="spandrel",
+        scale=None,
+        tile=400,
+        governor=governor,
+    )
+    clone = base.create_isolated_upscaler()
+    assert clone.backend == "spandrel"
+    assert clone.weights_path == custom_weights
+    assert clone._enhance_lock is not base._enhance_lock
+    assert clone.governor is governor
+
+    with pytest.raises(ValueError, match="Unsupported upscaler backend"):
+        MangaUpscaler(backend="invalid")
+
+    # Verify OOM recovery halves tile and restores both self.tile and runner.tile.
+    seen_tiles = []
+
+    class OomOnceRunner(module._TiledSpandrelRunner):
+        def _forward_tile(self, tile_rgb):
+            seen_tiles.append(self.tile)
+            if len(seen_tiles) == 1:
+                raise RuntimeError("CUDA out of memory")
+            return np.full((tile_rgb.shape[0] * self.scale, tile_rgb.shape[1] * self.scale, 3), 0.5, dtype=np.float32)
+
+    desc = SimpleNamespace(model=SimpleNamespace(), scale=2)
+    base.upscaler = OomOnceRunner(desc, tile=400, tile_pad=0, half=False, device="cpu")
+    base.scale = 2
+
+    page = tmp_path / "p.png"
+    Image.new("RGB", (8, 8), "black").save(page)
+    out = tmp_path / "o.png"
+    base.upscale_image(page, out)
+
+    assert seen_tiles == [400, 200]
+    assert base.tile == 400
+    assert base.upscaler.tile == 400
+    with Image.open(out) as result:
+        assert result.size == (16, 16)
+
+
+def test_pipeline_dynamic_scale_defaults_to_four_for_legacy_models():
+    from kira.pipeline import MangaPipeline
+
+    pipeline = MangaPipeline(model_name="RealESRGAN_x4plus_anime_6B", device="cpu")
+    assert pipeline.upscaler.scale == 4
+    snapshot = pipeline._resume_config_snapshot()
+    assert snapshot["upscaler"]["scale"] == 4

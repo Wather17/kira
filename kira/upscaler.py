@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import tempfile
@@ -90,13 +91,139 @@ def _next_oom_tile(current_tile: int) -> int:
     return max(MIN_OOM_TILE, current_tile // 2)
 
 
+_VALID_BACKENDS = ("auto", "spandrel", "realesrgan")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class _TiledSpandrelRunner:
+    """Tiled inference adapter around a spandrel ImageModelDescriptor.
+
+    Exposes `.tile` and `.enhance(img, outscale=...) -> (bgr_uint8, None)` so it
+    integrates directly with MangaUpscaler's lock and CUDA OOM recovery logic.
+    """
+
+    def __init__(
+        self,
+        descriptor,
+        *,
+        tile: int = 400,
+        tile_pad: int = 10,
+        pre_pad: int = 0,
+        half: bool = False,
+        device=None,
+    ):
+        self.descriptor = descriptor
+        self.model = descriptor.model
+        self.scale = int(getattr(descriptor, "scale", 4) or 4)
+        self.tile = int(tile)
+        self.tile_pad = max(0, int(tile_pad))
+        self.pre_pad = max(0, int(pre_pad))
+        self.device = device
+        device_str = str(device) if device is not None else "cpu"
+        self.half = bool(half and device_str.startswith("cuda"))
+
+        if hasattr(self.model, "eval") and callable(self.model.eval):
+            self.model.eval()
+        if device is not None and hasattr(self.model, "to") and callable(self.model.to):
+            self.model = self.model.to(device)
+        if self.half and hasattr(self.model, "half") and callable(self.model.half):
+            self.model = self.model.half()
+        elif not self.half and hasattr(self.model, "float") and callable(self.model.float):
+            self.model = self.model.float()
+
+    def _forward_tile(self, tile_rgb: np.ndarray) -> np.ndarray:
+        if torch is None:
+            raise RuntimeError("PyTorch is required for spandrel inference.")
+        tensor = torch.from_numpy(np.ascontiguousarray(tile_rgb.transpose(2, 0, 1))).unsqueeze(0)
+        dtype = torch.float16 if self.half else torch.float32
+        tensor = tensor.to(device=self.device, dtype=dtype)
+        with torch.inference_mode():
+            if self.half and str(self.device).startswith("cuda"):
+                autocast = getattr(getattr(torch, "cuda", None), "amp", None)
+                if autocast is not None and hasattr(autocast, "autocast"):
+                    with autocast.autocast(enabled=False):
+                        out_tensor = self.model(tensor)
+                else:
+                    out_tensor = self.model(tensor)
+            else:
+                out_tensor = self.model(tensor)
+        out = out_tensor.squeeze(0).float().clamp(0.0, 1.0).cpu().numpy()
+        return np.transpose(out, (1, 2, 0))
+
+    def enhance(self, img: np.ndarray, outscale: Optional[float] = None) -> Tuple[np.ndarray, None]:
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        orig_h, orig_w = img.shape[:2]
+        img_rgb = img[..., ::-1].astype(np.float32) / 255.0
+
+        pad_applied = 0
+        if self.pre_pad > 0:
+            pad_mode = "reflect" if min(orig_h, orig_w) > self.pre_pad else "edge"
+            img_rgb = np.pad(
+                img_rgb,
+                ((self.pre_pad, self.pre_pad), (self.pre_pad, self.pre_pad), (0, 0)),
+                mode=pad_mode,
+            )
+            pad_applied = self.pre_pad
+
+        h, w = img_rgb.shape[:2]
+        model_scale = self.scale
+
+        if self.tile <= 0 or (w <= self.tile and h <= self.tile):
+            out_rgb = self._forward_tile(img_rgb)
+        else:
+            out_rgb = np.empty((h * model_scale, w * model_scale, 3), dtype=np.float32)
+            for y in range(0, h, self.tile):
+                y_end = min(y + self.tile, h)
+                pad_y0 = max(0, y - self.tile_pad)
+                pad_y1 = min(h, y_end + self.tile_pad)
+                for x in range(0, w, self.tile):
+                    x_end = min(x + self.tile, w)
+                    pad_x0 = max(0, x - self.tile_pad)
+                    pad_x1 = min(w, x_end + self.tile_pad)
+
+                    tile_out = self._forward_tile(img_rgb[pad_y0:pad_y1, pad_x0:pad_x1])
+
+                    crop_y0 = (y - pad_y0) * model_scale
+                    crop_y1 = crop_y0 + (y_end - y) * model_scale
+                    crop_x0 = (x - pad_x0) * model_scale
+                    crop_x1 = crop_x0 + (x_end - x) * model_scale
+
+                    out_rgb[
+                        y * model_scale : y_end * model_scale,
+                        x * model_scale : x_end * model_scale,
+                    ] = tile_out[crop_y0:crop_y1, crop_x0:crop_x1]
+
+        if pad_applied > 0:
+            crop = pad_applied * model_scale
+            out_rgb = out_rgb[crop : out_rgb.shape[0] - crop, crop : out_rgb.shape[1] - crop]
+
+        out_u8 = np.clip(np.rint(out_rgb * 255.0), 0, 255).astype(np.uint8)
+        output_bgr = np.ascontiguousarray(out_u8[..., ::-1])
+
+        if outscale is not None and float(outscale) != float(model_scale):
+            target_w = max(1, int(round(orig_w * float(outscale))))
+            target_h = max(1, int(round(orig_h * float(outscale))))
+            interp = cv2.INTER_AREA if float(outscale) < float(model_scale) else cv2.INTER_LANCZOS4
+            output_bgr = cv2.resize(output_bgr, (target_w, target_h), interpolation=interp)
+
+        return output_bgr, None
+
+
 class MangaUpscaler:
-    """Real-ESRGAN upscaler engine optimized for Manga line-art and e-ink displays."""
+    """Pluggable manga upscaler (spandrel primary, Real-ESRGAN fallback, Lanczos last resort)."""
 
     def __init__(
         self,
         model_name: str = 'RealESRGAN_x4plus_anime_6B',
-        scale: int = 4,
+        scale: Optional[int] = None,
         tile: int = 400,
         tile_pad: int = 10,
         pre_pad: int = 0,
@@ -105,18 +232,30 @@ class MangaUpscaler:
         grayscale: bool = False,
         max_dimension: Optional[int] = 2400,
         weights_dir: Optional[Union[str, Path]] = None,
+        weights_path: Optional[Union[str, Path]] = None,
+        backend: str = "auto",
         verbose: bool = False,
         workers: int = 2,
         governor: Optional[AdaptiveResourceGovernor] = None,
         smart_upscale_min_dim: Optional[int] = DEFAULT_SMART_UPSCALE_MIN_DIM,
         auto_levels: bool = False,
     ):
-        if model_name not in MODEL_URLS:
+        if backend not in _VALID_BACKENDS:
+            raise ValueError(f"Unsupported upscaler backend {backend!r}. Expected one of {_VALID_BACKENDS}.")
+        if weights_path is None and model_name not in MODEL_URLS:
             default_model = "RealESRGAN_x4plus_anime_6B"
             print(f"[Kira Warning] Unknown model {model_name!r}. Using {default_model}.")
             model_name = default_model
         self.model_name = model_name
-        self.scale = scale
+        self._explicit_scale = scale is not None
+        if scale is not None:
+            self.scale = int(scale)
+        elif model_name in MODEL_URLS:
+            self.scale = int(MODEL_URLS[model_name].get("scale", 4))
+        else:
+            self.scale = 4
+        self.backend = backend
+        self.active_backend: Optional[str] = None
         self.tile = tile
         self.tile_pad = tile_pad
         self.pre_pad = pre_pad
@@ -146,10 +285,14 @@ class MangaUpscaler:
         else:
             self.half = half
 
-
         # Model weights path
-        self.weights_dir = Path(weights_dir) if weights_dir else Path.home() / '.kira' / 'weights'
-        self.weights_path = self.weights_dir / f"{self.model_name}.pth"
+        self._custom_weights_path = Path(weights_path) if weights_path is not None else None
+        if self._custom_weights_path is not None:
+            self.weights_dir = Path(weights_dir) if weights_dir else self._custom_weights_path.parent
+            self.weights_path = self._custom_weights_path
+        else:
+            self.weights_dir = Path(weights_dir) if weights_dir else Path.home() / '.kira' / 'weights'
+            self.weights_path = self.weights_dir / f"{self.model_name}.pth"
 
         self.upscaler = None
         self.governor = governor
@@ -164,7 +307,7 @@ class MangaUpscaler:
         shared_governor = governor if governor is not None else self.governor
         clone = MangaUpscaler(
             model_name=self.model_name,
-            scale=self.scale,
+            scale=self.scale if self._explicit_scale else None,
             tile=self.tile if tile is None else tile,
             tile_pad=self.tile_pad,
             pre_pad=self.pre_pad,
@@ -174,26 +317,55 @@ class MangaUpscaler:
             auto_levels=self.auto_levels,
             max_dimension=self.max_dimension,
             weights_dir=self.weights_dir,
+            weights_path=self._custom_weights_path,
+            backend=self.backend,
             verbose=self.verbose,
             workers=self.workers,
             governor=shared_governor,
             smart_upscale_min_dim=self.smart_upscale_min_dim,
         )
+        clone.scale = self.scale
         clone.weights_path = self.weights_path
         return clone
 
     def download_weights_if_needed(self) -> Path:
-        """Download Real-ESRGAN model weights if not present locally."""
+        """Download model weights if not present locally and validate optional SHA-256."""
+        if self._custom_weights_path is not None:
+            if not self.weights_path.exists():
+                raise FileNotFoundError(f"Custom model weights not found: {self.weights_path}")
+            return self.weights_path
+
+        expected_sha256 = None
+        model_entry = MODEL_URLS.get(self.model_name)
+        if model_entry:
+            raw_sha = model_entry.get("sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                expected_sha256 = raw_sha.strip().lower()
+
         if self.weights_path.exists():
+            if expected_sha256:
+                actual_sha256 = _sha256_file(self.weights_path)
+                if actual_sha256 != expected_sha256:
+                    raise ValueError(
+                        f"SHA-256 mismatch for existing weights {self.weights_path}: "
+                        f"expected {expected_sha256}, got {actual_sha256}"
+                    )
             return self.weights_path
 
         with _WEIGHTS_DOWNLOAD_LOCK:
             if self.weights_path.exists():
+                if expected_sha256:
+                    actual_sha256 = _sha256_file(self.weights_path)
+                    if actual_sha256 != expected_sha256:
+                        raise ValueError(
+                            f"SHA-256 mismatch for existing weights {self.weights_path}: "
+                            f"expected {expected_sha256}, got {actual_sha256}"
+                        )
                 return self.weights_path
 
             self.weights_dir.mkdir(parents=True, exist_ok=True)
             url = MODEL_URLS[self.model_name]['url']
-            print(f"[Kira] Downloading Real-ESRGAN weights ({self.model_name})...")
+            print(f"[Kira] Downloading model weights ({self.model_name})...")
 
             def _progress(count, block_size, total_size):
                 if total_size > 0:
@@ -209,6 +381,13 @@ class MangaUpscaler:
                 urllib.request.urlretrieve(url, partial, _progress)
                 if partial.stat().st_size == 0:
                     raise OSError(f"Download returned empty weights for {self.model_name}")
+                if expected_sha256:
+                    actual_sha256 = _sha256_file(partial)
+                    if actual_sha256 != expected_sha256:
+                        raise ValueError(
+                            f"SHA-256 mismatch for downloaded weights ({self.model_name}): "
+                            f"expected {expected_sha256}, got {actual_sha256}"
+                        )
                 os.replace(partial, self.weights_path)
             finally:
                 partial.unlink(missing_ok=True)
@@ -216,8 +395,61 @@ class MangaUpscaler:
             print("\n[Kira] Weights download complete!")
             return self.weights_path
 
+    def _load_spandrel_model(self) -> None:
+        import spandrel
+
+        descriptor = spandrel.ModelLoader().load_from_file(str(self.weights_path))
+        image_desc_cls = getattr(spandrel, "ImageModelDescriptor", None)
+        if image_desc_cls is not None and not isinstance(descriptor, image_desc_cls):
+            raise TypeError(
+                f"Loaded model from {self.weights_path} is not an ImageModelDescriptor: {type(descriptor).__name__}"
+            )
+        runner = _TiledSpandrelRunner(
+            descriptor,
+            tile=self.tile,
+            tile_pad=self.tile_pad,
+            pre_pad=self.pre_pad,
+            half=self.half,
+            device=self.device,
+        )
+        if not self._explicit_scale:
+            self.scale = runner.scale
+        self.upscaler = runner
+        self.active_backend = "spandrel"
+
+    def _load_legacy_realesrgan(self) -> None:
+        from realesrgan import RealESRGANer
+        from basicsr.archs.rrdbnet_arch import RRDBNet
+        from realesrgan.archs.srvgg_arch import SRVGGNetCompact
+
+        model_entry = MODEL_URLS[self.model_name]
+        net_type = model_entry['net']
+        native_scale = int(model_entry.get('scale', 4))
+
+        if net_type == 'anime_6b':
+            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=native_scale)
+        elif net_type == 'general':
+            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=native_scale)
+        elif net_type == 'anime_v3':
+            model = SRVGGNetCompact(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=native_scale, act_type='prelu')
+        else:
+            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=native_scale)
+
+        self.upscaler = RealESRGANer(
+            scale=self.scale,
+            model_path=str(self.weights_path),
+            dni_weight=None,
+            model=model,
+            tile=self.tile,
+            tile_pad=self.tile_pad,
+            pre_pad=self.pre_pad,
+            half=self.half,
+            device=self.device
+        )
+        self.active_backend = "realesrgan"
+
     def _load_model(self):
-        """Initialize Real-ESRGAN model architecture."""
+        """Initialize upscaler model (spandrel primary, legacy RealESRGANer fallback, Lanczos last resort)."""
         if self.upscaler is not None:
             return
 
@@ -227,41 +459,37 @@ class MangaUpscaler:
 
         try:
             self.download_weights_if_needed()
-            from realesrgan import RealESRGANer
-            from basicsr.archs.rrdbnet_arch import RRDBNet
-            from realesrgan.archs.srvgg_arch import SRVGGNetCompact
-
-
-            net_type = MODEL_URLS[self.model_name]['net']
-
-            if net_type == 'anime_6b':
-                model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4)
-            elif net_type == 'general':
-                model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4)
-            elif net_type == 'anime_v3':
-                model = SRVGGNetCompact(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=4, act_type='prelu')
-            else:
-                model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4)
-
-            self.upscaler = RealESRGANer(
-                scale=self.scale,
-                model_path=str(self.weights_path),
-                dni_weight=None,
-                model=model,
-                tile=self.tile,
-                tile_pad=self.tile_pad,
-                pre_pad=self.pre_pad,
-                half=self.half,
-                device=self.device
-            )
         except Exception as e:
-            # Fallback if basicsr/realesrgan package setup has issues on certain PyTorch versions
-            print(f"[Kira Warning] Native RealESRGANer load exception ({e}). Utilizing PyTorch direct model fallback.")
+            print(f"[Kira Warning] Failed to obtain model weights ({e}). Using Lanczos fallback.")
             self._load_fallback_model()
+            return
+
+        if self.backend in ("auto", "spandrel"):
+            try:
+                self._load_spandrel_model()
+                return
+            except Exception as e:
+                print(
+                    f"[Kira Warning] spandrel backend unavailable or failed ({e}). "
+                    "Falling back to legacy RealESRGANer."
+                )
+
+        if self.backend in ("auto", "realesrgan") and self.model_name in MODEL_URLS:
+            try:
+                self._load_legacy_realesrgan()
+                return
+            except Exception as e:
+                print(
+                    f"[Kira Warning] Native RealESRGANer load exception ({e}). "
+                    "Utilizing Lanczos fallback."
+                )
+
+        self._load_fallback_model()
 
     def _load_fallback_model(self):
-        """Fallback loader directly using torch for inference if basicsr dependencies fail."""
+        """Fallback loader using Lanczos resize if neural backends fail."""
         self.upscaler = "FALLBACK"
+        self.active_backend = "fallback"
 
     def _enhance_with_oom_recovery(self, img: np.ndarray, page_name: str) -> np.ndarray:
         """Execute Real-ESRGAN enhance serialized by instance lock with CUDA OOM retry."""
