@@ -13,7 +13,7 @@ import importlib.metadata
 import json
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 
 from kira.canvas import CanvasConfig
@@ -930,13 +930,86 @@ class MangaPipeline:
             or any(has_chapter_prefix(item.name) for item in items)
         )
 
+    @staticmethod
+    def _parse_selected_entries(selected_items: Optional[Union[str, Sequence[str]]]) -> Optional[List[str]]:
+        """Parse the notebook's JSON list of exact direct-child input names."""
+        if selected_items is None or (isinstance(selected_items, str) and not selected_items.strip()):
+            return None
+        if isinstance(selected_items, str):
+            try:
+                selected_items = json.loads(selected_items)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "Manga_Selection must be blank or a JSON list of exact input names, "
+                    'for example ["Series A.cbz", "Series B"].'
+                ) from exc
+        if not isinstance(selected_items, (list, tuple)) or not selected_items:
+            raise ValueError("Manga_Selection must be blank or a non-empty list of exact input names.")
+        names = []
+        for name in selected_items:
+            if (
+                not isinstance(name, str) or not name or name in {".", ".."}
+                or Path(name).name != name or "/" in name or "\\" in name
+            ):
+                raise ValueError(
+                    f"Invalid selected input name {name!r}; use an exact direct-child file or folder name."
+                )
+            names.append(name)
+        if len(set(names)) != len(names):
+            raise ValueError("Manga_Selection contains duplicate input names.")
+        return names
+
+    def _resolve_directory_selection(
+        self, root: Path, selected_items: Optional[Union[str, Sequence[str]]]
+    ) -> List[Path]:
+        """Resolve a manual selection exactly; reject flat inputs Kira groups as one title."""
+        names = self._parse_selected_entries(selected_items)
+        if root.is_file():
+            raise ValueError("Manga_Selection applies only when Manga_Input_Folder is a root directory of entries.")
+        available = self._directory_items(root)
+        if names is None:
+            return available
+        if get_image_files(root, recursive=False):
+            raise ValueError("Manga_Selection applies only when Manga_Input_Folder is a root directory of entries.")
+
+        # Selection means selecting whole titles represented by direct child files/folders.
+        # A flat loose-chapter directory is already one grouped input in Kira's existing rules;
+        # filtering its children would silently turn a partial chapter set into a title.
+        if self._group_directory_items(available):
+            raise ValueError(
+                "Manga_Selection cannot be used when the input root is grouped as loose chapters "
+                "or one combined book. Put each title in its own direct child folder/archive, "
+                "or leave Manga_Selection blank to keep the existing grouping behavior."
+            )
+
+        by_name = {item.name: item for item in available}
+        missing = [name for name in names if name not in by_name]
+        if missing:
+            raise ValueError(
+                "Manga_Selection names must exactly match supported direct input entries. "
+                f"Unknown: {', '.join(missing)}. Available: {', '.join(by_name) or '(none)'}"
+            )
+        selected = [by_name[name] for name in names]
+        if self._group_directory_items(selected):
+            raise ValueError(
+                "The selected entries would be grouped by the current Auto-Merge settings. "
+                "Select complete independent title folders/archives, or leave Manga_Selection blank."
+            )
+        self._validate_distinct_titles(selected)
+        return natural_sort_filenames(selected)
+
     def plan_batch(
         self,
         input_dir: Union[str, Path],
         output_dir: Union[str, Path],
         resume: bool = False,
+        selected_items: Optional[Union[str, Sequence[str]]] = None,
     ) -> Dict[str, Any]:
-        """Preview inputs, volume grouping, audit, and completed checkpoints."""
+        """Preview inputs, volume grouping, audit, and completed checkpoints.
+
+        ``selected_items`` is an optional exact list (or JSON list string) of
+        supported direct children under ``input_dir``. Blank preserves the full batch.
+        """
         from kira.merger import VolumeMerger
         from kira.resume import ResumeManifest, input_fingerprint
 
@@ -1015,9 +1088,12 @@ class MangaPipeline:
             add_unit(path.stem, label, path, identity, mapping_source=source)
 
         if root.is_file() or get_image_files(root, recursive=False):
+            if selected_items not in (None, ""):
+                raise ValueError("Manga_Selection applies only when Manga_Input_Folder is a root directory of entries.")
             add_input(root, signature(root), str(root.resolve()))
         else:
-            items = self._directory_items(root)
+            items = self._resolve_directory_selection(root, selected_items)
+            plan["selected_entries"] = [item.name for item in items]
             group = self._group_directory_items(items)
             if self.auto_merge_mode == "off_single" and items:
                 title = (
@@ -1042,27 +1118,32 @@ class MangaPipeline:
         output_dir: Union[str, Path],
         resume: bool = False,
         zip_batch: bool = False,
+        selected_items: Optional[Union[str, Sequence[str]]] = None,
     ) -> List[Dict[str, Union[str, Path, int, float]]]:
         """
         Process all manga archives or image folders inside an input directory.
+
+        ``selected_items`` optionally filters exact direct-child file/folder names;
+        blank retains the historical full-directory behavior.
         """
         batch_started = time.monotonic()
         self.last_report_path = None
         resume = resume or zip_batch
         in_path = resolve_google_drive_path(str(input_dir))
         out_path = resolve_google_drive_path(str(output_dir))
-        out_path.mkdir(parents=True, exist_ok=True)
         self.last_failures = []
         self.last_merge_warnings = []
 
         if not in_path.exists():
             raise FileNotFoundError(f"Input directory not found: {in_path}")
 
-        items_to_process = self._directory_items(in_path)
+        items_to_process = self._resolve_directory_selection(in_path, selected_items)
 
         if not items_to_process:
             print(f"[Kira Pipeline Warning] No manga archives or image folders found in {in_path}")
             return []
+
+        out_path.mkdir(parents=True, exist_ok=True)
 
         group_items = self._group_directory_items(items_to_process)
         if not group_items or self.auto_merge_mode == "off_chapters":
@@ -1076,6 +1157,7 @@ class MangaPipeline:
             from kira.resume import ResumeManifest, input_fingerprint
             store = ResumeManifest(out_path)
             source_signature = input_fingerprint(in_path)
+            selected_entries = [item.name for item in items_to_process]
             previous_batch = store.data.get("batch") or {}
             if (
                 previous_batch.get("input_root") == str(in_path.resolve())
@@ -1143,6 +1225,7 @@ class MangaPipeline:
                     "grouping_mapping": grouping_mapping,
                     "grouping_mapping_source": grouping_mapping_source,
                     "grouping_plan": grouping_plan,
+                    "selected_entries": selected_entries,
                     "units": units,
                     "updated": time.time(),
                 }
