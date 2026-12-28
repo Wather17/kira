@@ -716,5 +716,33 @@ def inspect_pages_cmd(
     console.print(f"Review HTML: {html_path}", markup=False)
 
 
+@cli.command(name="apply-page-filter")
+@click.option("-i", "--input", "input_path", required=True, type=click.Path(exists=True, path_type=Path), help="Original input directory, archive, or EPUB (never modified).")
+@click.option("--report", "report_path", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Reviewed report.json produced by `kira inspect-pages`.")
+@click.option("-o", "--output", "output_path", required=True, type=click.Path(path_type=Path), help="Output clean .cbz file path or destination directory (must differ from input).")
+def apply_page_filter_cmd(input_path: Path, report_path: Path, output_path: Path):
+    """Create a clean CBZ copy removing only pages marked approved_for_removal: true."""
+    from kira.page_inspector import apply_page_filter
+
+    try:
+        summary = apply_page_filter(input_path, report_path, output_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    table = Table(title="Kira Page Filter Summary", border_style="green")
+    table.add_column("Metric", style="bold white")
+    table.add_column("Value", style="cyan", justify="right")
+    table.add_row("Total pages", str(summary["total_pages"]))
+    table.add_row("Kept pages", str(summary["kept_pages"]))
+    table.add_row("Removed pages", str(summary["removed_pages"]))
+    table.add_row("ComicInfo.xml preserved", "yes" if summary["preserved_comicinfo"] else "no")
+    console.print(table)
+    if summary["removed"]:
+        console.print("Removed pages:")
+        for item in summary["removed"]:
+            console.print(f" - #{item['index']}: {item['name']}", markup=False)
+    console.print(f"Clean CBZ: {summary['output']}", markup=False)
+
+
 if __name__ == "__main__":
     cli()

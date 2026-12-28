@@ -487,3 +487,151 @@ def write_review_report(
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     html_path.write_text(_render_review_html(report, thumbs), encoding="utf-8")
     return report_path, html_path
+
+
+def _read_comicinfo_bytes(input_path: Path) -> Optional[bytes]:
+    """Return ComicInfo.xml bytes from input dir/archive if present (read-only)."""
+    if input_path.is_dir():
+        for entry in input_path.iterdir():
+            if entry.is_file() and entry.name.lower() == "comicinfo.xml":
+                return entry.read_bytes()
+        return None
+    suffix = input_path.suffix.lower()
+    if suffix in {".cbz", ".zip", ".epub"}:
+        with zipfile.ZipFile(input_path) as archive:
+            for info in archive.infolist():
+                if not info.is_dir() and Path(info.filename).name.lower() == "comicinfo.xml":
+                    return archive.read(info)
+        return None
+    if suffix in SUPPORTED_ARCHIVE_EXTS:
+        with tempfile.TemporaryDirectory(prefix="kira-comicinfo-") as temp_dir:
+            extractor = MangaExtractor(temp_dir=Path(temp_dir))
+            extracted_root, _ = extractor.extract(input_path)
+            for entry in extracted_root.rglob("*"):
+                if entry.is_file() and entry.name.lower() == "comicinfo.xml":
+                    return entry.read_bytes()
+    return None
+
+
+def apply_page_filter(
+    input_path: Union[str, Path],
+    report_path: Union[str, Path],
+    output_path: Union[str, Path],
+) -> Dict[str, Any]:
+    """Create a clean CBZ copy omitting only explicitly approved pages from report.json.
+
+    Never modifies or deletes input_path. Fails closed on overwrite attempts,
+    hash/identity mismatches, or partial spread-half approvals.
+    """
+    import os
+
+    src = Path(input_path).resolve()
+    rep_path = Path(report_path).resolve()
+    dst_raw = Path(output_path)
+
+    if not src.exists():
+        raise FileNotFoundError(f"Input path not found: {src}")
+    if not rep_path.is_file():
+        raise FileNotFoundError(f"Inspection report not found: {rep_path}")
+
+    if dst_raw.suffix.lower() == ".cbz":
+        target_cbz = dst_raw.resolve()
+    else:
+        target_dir = dst_raw.resolve()
+        target_cbz = target_dir / f"{src.stem}_clean.cbz"
+
+    # Anti-overwrite guards: never write onto or inside the original input.
+    if target_cbz == src or (dst_raw.exists() and dst_raw.resolve() == src):
+        raise ValueError(f"Refusing to overwrite input path in place: {target_cbz}")
+    if src.is_dir() and target_cbz.is_relative_to(src):
+        raise ValueError(f"Output path must be outside the input directory: {target_cbz}")
+
+    try:
+        report = json.loads(rep_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid report JSON {rep_path}: {exc}") from exc
+
+    if not isinstance(report, dict) or report.get("schema_version") != REPORT_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported report schema_version {report.get('schema_version')!r}; "
+            f"expected {REPORT_SCHEMA_VERSION}"
+        )
+
+    report_pages = report.get("pages")
+    if not isinstance(report_pages, list):
+        raise ValueError("Report is missing a valid 'pages' list.")
+
+    # Gather explicit removals strictly requiring boolean True.
+    remove_by_index: Dict[int, str] = {}
+    for entry in report_pages:
+        if entry.get("approved_for_removal") is True:
+            idx = int(entry["index"])
+            remove_by_index[idx] = str(entry["name"])
+
+    for cluster in report.get("clusters") or []:
+        for member in cluster.get("members") or []:
+            if member.get("approved_for_removal") is True:
+                part = member.get("part", "full")
+                if part in ("left", "right"):
+                    raise ValueError(
+                        f"Partial spread removal is not supported automatically for "
+                        f"#{member.get('index')} ({member.get('name')}, part={part}). "
+                        "Approve the full page in report['pages'] or split manually."
+                    )
+                idx = int(member["index"])
+                remove_by_index[idx] = str(member["name"])
+
+    # Read source read-only and verify exact count, order/name, and SHA-256 identity.
+    _input_type, raw_pages = _iter_source_pages(src)
+    if len(raw_pages) != len(report_pages) or len(raw_pages) != int(report.get("page_count", len(report_pages))):
+        raise ValueError(
+            f"Input page count changed since inspection "
+            f"(expected {report.get('page_count')}, found {len(raw_pages)})."
+        )
+
+    for (actual_name, actual_bytes), expected in zip(raw_pages, report_pages):
+        expected_name = str(expected.get("name", ""))
+        expected_sha = str(expected.get("sha256", "")).lower()
+        actual_sha = _sha256_bytes(actual_bytes)
+        if actual_name != expected_name or actual_sha != expected_sha:
+            raise ValueError(
+                f"Page mismatch at index {expected.get('index')}: "
+                f"expected ({expected_name!r}, {expected_sha[:12]}...), "
+                f"found ({actual_name!r}, {actual_sha[:12]}...). Refusing to filter modified input."
+            )
+
+    comicinfo = _read_comicinfo_bytes(src)
+    kept: List[Tuple[str, bytes]] = []
+    removed: List[Dict[str, Any]] = []
+    for index, (name, data) in enumerate(raw_pages, 1):
+        if index in remove_by_index:
+            removed.append({"index": index, "name": name})
+        else:
+            kept.append((name, data))
+
+    if not kept:
+        raise ValueError("Refusing to create an empty CBZ: all pages were marked for removal.")
+
+    target_cbz.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_cbz.stem}.", suffix=".cbz.tmp", dir=target_cbz.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as archive:
+            if comicinfo is not None:
+                archive.writestr("ComicInfo.xml", comicinfo)
+            for name, data in kept:
+                archive.writestr(name, data)
+        os.replace(tmp_path, target_cbz)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    return {
+        "input": str(src),
+        "output": str(target_cbz),
+        "total_pages": len(raw_pages),
+        "kept_pages": len(kept),
+        "removed_pages": len(removed),
+        "removed": removed,
+        "preserved_comicinfo": comicinfo is not None,
+    }

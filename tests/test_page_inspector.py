@@ -229,3 +229,100 @@ def test_inspect_pages_supports_cbz_and_epub_read_only_via_cli(tmp_path):
     assert epub_report["input_type"] == "epub"
     assert epub_report["page_count"] == 2
     assert epub_report["summary"]["clusters"] == 1
+
+
+def test_apply_page_filter_removes_only_approved_and_preserves_comicinfo(tmp_path):
+    from kira.page_inspector import apply_page_filter
+
+    pages_dir = tmp_path / "src_pages"
+    pages_dir.mkdir()
+    _make_textured_page(1).save(pages_dir / "0000_cover.jpg", quality=92)
+    _make_credit_page(0).save(pages_dir / "0001_credit.jpg", quality=92)
+    _make_textured_page(2).save(pages_dir / "0002_story.jpg", quality=92)
+    _make_credit_page(0).save(pages_dir / "0003_credit.jpg", quality=92)
+    comicinfo_xml = b"<ComicInfo><Title>Sample</Title></ComicInfo>"
+    (pages_dir / "ComicInfo.xml").write_bytes(comicinfo_xml)
+
+    cbz = tmp_path / "vol.cbz"
+    with zipfile.ZipFile(cbz, "w") as zf:
+        for f in sorted(pages_dir.iterdir()):
+            zf.write(f, arcname=f.name)
+    cbz_hash_before = hashlib.sha256(cbz.read_bytes()).hexdigest()
+
+    report, thumbs = inspect_pages(cbz)
+    # Mark ONLY index 2 (0001_credit.jpg) approved_for_removal = True; leave 0003_credit.jpg intact.
+    report["pages"][1]["approved_for_removal"] = True
+    # Non-boolean truthy value must NOT trigger removal.
+    report["pages"][3]["approved_for_removal"] = "yes"
+    report_path, _ = write_review_report(report, thumbs, tmp_path / "review")
+
+    clean_cbz = tmp_path / "clean" / "vol_clean.cbz"
+    runner = CliRunner()
+    help_res = runner.invoke(cli, ["apply-page-filter", "--help"])
+    assert help_res.exit_code == 0
+
+    res = runner.invoke(cli, ["apply-page-filter", "-i", str(cbz), "--report", str(report_path), "-o", str(clean_cbz)])
+    assert res.exit_code == 0, res.output
+    assert hashlib.sha256(cbz.read_bytes()).hexdigest() == cbz_hash_before
+    assert "0001_credit.jpg" in res.output
+
+    with zipfile.ZipFile(clean_cbz) as archive:
+        assert archive.namelist() == ["ComicInfo.xml", "0000_cover.jpg", "0002_story.jpg", "0003_credit.jpg"]
+        assert archive.read("ComicInfo.xml") == comicinfo_xml
+
+    # Directory output writes <stem>_clean.cbz.
+    out_dir = tmp_path / "clean_dir"
+    dir_summary = apply_page_filter(cbz, report_path, out_dir)
+    assert dir_summary["removed_pages"] == 1
+    assert Path(dir_summary["output"]) == out_dir.resolve() / "vol_clean.cbz"
+
+
+def test_apply_page_filter_rejects_overwrite_hash_mismatch_and_partial_spread(tmp_path):
+    from kira.page_inspector import apply_page_filter
+
+    pages_dir = tmp_path / "book"
+    pages_dir.mkdir()
+    _make_textured_page(10).save(pages_dir / "001.jpg", quality=92)
+    _make_credit_page(0).save(pages_dir / "002.jpg", quality=92)
+    cbz = tmp_path / "book.cbz"
+    create_cbz_archive(pages_dir, cbz)
+
+    report, thumbs = inspect_pages(cbz)
+    report_path, _ = write_review_report(report, thumbs, tmp_path / "rep")
+
+    # Anti-overwrite on archive and inside input directory.
+    with pytest.raises(ValueError, match="overwrite"):
+        apply_page_filter(cbz, report_path, cbz)
+    dir_report, dir_thumbs = inspect_pages(pages_dir)
+    dir_report_path, _ = write_review_report(dir_report, dir_thumbs, tmp_path / "dir_rep")
+    with pytest.raises(ValueError, match="outside the input directory"):
+        apply_page_filter(pages_dir, dir_report_path, pages_dir / "clean.cbz")
+
+    # Partial spread half removal fails closed.
+    spread_report = json.loads(report_path.read_text(encoding="utf-8"))
+    spread_report["clusters"] = [{
+        "id": "repeat_half_01",
+        "kind": "repeat_half",
+        "count": 1,
+        "max_hamming": 0,
+        "members": [{"index": 1, "name": "001.jpg", "part": "right", "approved_for_removal": True}],
+    }]
+    spread_report_path = tmp_path / "spread_report.json"
+    spread_report_path.write_text(json.dumps(spread_report), encoding="utf-8")
+    with pytest.raises(ValueError, match="Partial spread removal"):
+        apply_page_filter(cbz, spread_report_path, tmp_path / "out_spread.cbz")
+
+    # Rejects when input content diverged from report SHA-256.
+    _make_textured_page(99).save(pages_dir / "001.jpg", quality=92)
+    create_cbz_archive(pages_dir, cbz)
+    with pytest.raises(ValueError, match="Page mismatch"):
+        apply_page_filter(cbz, report_path, tmp_path / "out_mismatch.cbz")
+    assert not (tmp_path / "out_mismatch.cbz").exists()
+
+    # Rejects removing every page.
+    fresh_report, fresh_thumbs = inspect_pages(cbz)
+    for page in fresh_report["pages"]:
+        page["approved_for_removal"] = True
+    all_rm_path, _ = write_review_report(fresh_report, fresh_thumbs, tmp_path / "all_rm")
+    with pytest.raises(ValueError, match="empty CBZ"):
+        apply_page_filter(cbz, all_rm_path, tmp_path / "out_empty.cbz")

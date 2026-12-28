@@ -290,3 +290,18 @@ Inspeciona páginas localmente (100% CPU, estritamente somente-leitura) para agr
 ```bash
 kira inspect-pages -i "./meu_manga.cbz" -o "./revisao_paginas"
 ```
+
+---
+
+## 8. `kira apply-page-filter`
+Gera uma cópia `.cbz` limpa omitindo **somente** as páginas marcadas explicitamente com `"approved_for_removal": true` no `report.json` produzido por `kira inspect-pages`. Nunca altera ou apaga a entrada original, recusa sobrescrita in-place, valida contagem/nome/SHA-256 de cada página, falha em remoções parciais de metades de spread (`left`/`right`) e preserva `ComicInfo.xml` e a ordem natural das páginas restantes.
+
+| Opção | Tipo | Padrão | Descrição |
+| :--- | :--- | :--- | :--- |
+| `-i, --input` **(Obrigatório)** | `PATH` | — | Pasta, arquivo ou `.epub` original (somente leitura). |
+| `--report` **(Obrigatório)** | `PATH` | — | Caminho do `report.json` revisado pelo usuário. |
+| `-o, --output` **(Obrigatório)** | `PATH` | — | Caminho do `.cbz` limpo ou pasta de destino (diferente da origem). |
+
+```bash
+kira apply-page-filter -i "./meu_manga.cbz" --report "./revisao_paginas/report.json" -o "./limpos/meu_manga_clean.cbz"
+```
