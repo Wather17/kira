@@ -273,3 +273,20 @@ Instala as dependências no Python da sessão do Google Colab. Isso inclui a rev
 ```bash
 kira colab-setup
 ```
+
+---
+
+## 7. `kira inspect-pages`
+Inspeciona páginas localmente (100% CPU, estritamente somente-leitura) para agrupar possíveis créditos repetidos (`dHash` de página inteira, metades esquerda/direita de spreads largos e faixa inferior de 20%), QR codes, páginas quase em branco/sólidas e tags informativas de nome de arquivo. Protege `0000_cover.*` e grava `report.json` (com `approved_for_removal: false`) e `review.html` offline com miniaturas embutidas.
+
+| Opção | Tipo | Padrão | Descrição |
+| :--- | :--- | :--- | :--- |
+| `-i, --input` **(Obrigatório)** | `PATH` | — | Pasta de imagens/capítulos, `.cbz`/`.zip`/`.cbr`/`.rar`/`.pdf` ou `.epub`. |
+| `-o, --output` **(Obrigatório)** | `PATH` | — | Pasta de destino para `report.json` e `review.html`. |
+| `--min-repeats` | `INT` | `2` | Mínimo de ocorrências para cluster de página inteira ou metade de spread. |
+| `--min-footer-repeats` | `INT` | `3` | Mínimo de ocorrências para cluster de rodapé (20% inferiores). |
+| `--hamming-threshold` | `INT` | `6` | Distância máxima de Hamming para clustering `dHash` de página/metade. |
+
+```bash
+kira inspect-pages -i "./meu_manga.cbz" -o "./revisao_paginas"
+```
