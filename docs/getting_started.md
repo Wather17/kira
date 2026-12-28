@@ -59,6 +59,12 @@ python -m pip install pytest numpy Pillow opencv-python-headless natsort request
 python -m pytest tests/ -q
 ```
 
+A suíte padrão é totalmente offline e segura tanto no ambiente leve quanto com
+PyTorch CPU e KCC instalados (`tests/conftest.py` direciona pesos padrão para
+diretórios temporários e bloqueia downloads acidentais via `urlretrieve`).
+Validações de inferência neural real com pesos baixados devem ser executadas
+explicitamente fora da suíte padrão (por exemplo, em sessão GPU no Colab).
+
 ### Passo 4: Verificar a Instalação
 Execute o comando de ajuda para confirmar que o executável `kira` está ativo:
 ```bash

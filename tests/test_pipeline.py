@@ -45,7 +45,7 @@ def test_manga_pipeline_end_to_end(format_requested, status):
 
         out_dir = tmp_path / "output_drive"
 
-        # Initialize pipeline (uses fallback upscaling / convert if torch/realesrgan weights not downloaded in test)
+        # Explicitly select fallback backend so tests are identical with or without PyTorch.
         pipeline = MangaPipeline(
             model_name="RealESRGAN_x4plus_anime_6B",
             scale=4,
@@ -54,6 +54,7 @@ def test_manga_pipeline_end_to_end(format_requested, status):
             kindle_profile="KPW5",
             output_format=format_requested
         )
+        pipeline.upscaler.upscaler = "FALLBACK"
 
         pipeline.converter.kcc_bin = None
         stats = pipeline.process_item(cbz_input, out_dir)
@@ -71,7 +72,7 @@ def test_manga_pipeline_concurrent_workers():
 
         out_dir = tmp_path / "output_drive"
 
-        # Initialize pipeline with 2 concurrent workers
+        # Initialize pipeline with 2 concurrent workers and explicit fallback backend.
         pipeline = MangaPipeline(
             model_name="RealESRGAN_x4plus_anime_6B",
             scale=4,
@@ -81,6 +82,7 @@ def test_manga_pipeline_concurrent_workers():
             output_format="CBZ",
             workers=2
         )
+        pipeline.upscaler.upscaler = "FALLBACK"
 
         stats = pipeline.process_item(cbz_input, out_dir)
         assert stats['title'] == "Bleach_Ch01"
@@ -104,6 +106,7 @@ def test_pipeline_work_dir_uses_safe_temp_when_no_temp_dir():
                 kindle_profile="KPW5",
                 output_format="CBZ"
             )
+            pipeline.upscaler.upscaler = "FALLBACK"
             stats = pipeline.process_item(cbz_input, out_dir)
         assert stats['title'] == "Naruto_Ch01"
         mock_safe.assert_called_once_with("work")
@@ -125,6 +128,7 @@ def test_pipeline_work_dir_respects_explicit_temp_dir():
             kindle_profile="KPW5",
             output_format="CBZ"
         )
+        pipeline.upscaler.upscaler = "FALLBACK"
         stats = pipeline.process_item(cbz_input, out_dir, temp_dir=explicit_temp)
         assert stats['title'] == "DeathNote_Ch01"
         assert Path(stats['output']).exists()
@@ -818,6 +822,7 @@ def test_pipeline_supports_pdf_file_and_batch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(MangaExtractor, "_extract_pdf", count_render)
     pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ")
+    pipeline.upscaler.upscaler = "FALLBACK"
     single = pipeline.process_item(source, tmp_path / "single")
     batch = pipeline.process_directory(source_dir, tmp_path / "batch", resume=True)
 
@@ -869,6 +874,7 @@ def test_plan_batch_audits_chapters_and_validates_resume_without_writes(tmp_path
     output = tmp_path / "output"
     mapping = {1: [1, 2, 3, 4], 2: [5, 6]}
     pipeline = MangaPipeline(device="cpu", output_format="CBZ", scale=1, volume_mapping=mapping)
+    pipeline.upscaler.upscaler = "FALLBACK"
     monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", lambda title: {})
     monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", lambda title: {})
 
@@ -918,6 +924,7 @@ def test_pipeline_writes_partial_batch_report_when_enabled(tmp_path, write_repor
     broken.write_text("invalid CBZ")
     output = tmp_path / "outputs"
     pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ", write_report=write_report)
+    pipeline.upscaler.upscaler = "FALLBACK"
 
     assert len(pipeline.process_directory(source, output)) == 1
     assert len(pipeline.last_failures) == 1
@@ -945,6 +952,7 @@ def test_pipeline_report_stays_outside_batch_zip(tmp_path):
     previous = output / REPORT_FILENAME
     previous.write_text("previous batch")
     pipeline = MangaPipeline(device="cpu", scale=1, output_format="CBZ")
+    pipeline.upscaler.upscaler = "FALLBACK"
     results = pipeline.process_directory(sources, output, zip_batch=True)
     assert len(results) == 2
     with zipfile.ZipFile(results[-1]["output"]) as archive:
@@ -1026,3 +1034,10 @@ def test_explicit_chapter_prefix_and_shorthand_trigger_grouping(tmp_path):
     plan = pipeline.plan_batch(tmp_path, tmp_path / "output")
     assert len(plan["items"]) == 1
     assert plan["items"][0]["chapters"] == ["Story_Chapter_01", "Story_C02"]
+
+
+def test_default_pipeline_tests_isolate_weights_and_block_downloads(tmp_path):
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ")
+    assert pipeline.upscaler.weights_dir.is_relative_to(tmp_path)
+    with pytest.raises(AssertionError, match="Unexpected remote model weight download"):
+        pipeline.upscaler.download_weights_if_needed()
