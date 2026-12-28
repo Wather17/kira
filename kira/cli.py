@@ -23,6 +23,9 @@ console = Console()
 
 def _create_batch_zip(pipeline: MangaPipeline, output_dir: Path):
     try:
+        expected_batch_id = getattr(pipeline, "_last_batch_id", None)
+        if isinstance(expected_batch_id, str) and expected_batch_id:
+            return pipeline.create_batch_zip(output_dir, expected_batch_id=expected_batch_id)
         return pipeline.create_batch_zip(output_dir)
     except (OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc

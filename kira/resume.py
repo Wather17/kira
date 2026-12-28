@@ -265,18 +265,23 @@ class ResumeManifest:
         finally:
             process_lock.release()
 
-    def set_batch(self, batch: dict) -> None:
+    @staticmethod
+    def compute_batch_id(batch: dict) -> str:
+        identity = {key: value for key, value in batch.items() if key not in {"id", "archive", "updated"}}
+        return hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def set_batch(self, batch: dict) -> str:
         with self.locked():
-            identity = {key: value for key, value in batch.items() if key not in {"id", "archive", "updated"}}
-            batch_id = hashlib.sha256(
-                json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            ).hexdigest()
+            batch_id = self.compute_batch_id(batch)
             previous = self.data.get("batch") or {}
             if previous.get("id") == batch_id and previous.get("archive"):
                 batch["archive"] = previous["archive"]
             batch["id"] = batch_id
             self.data["batch"] = batch
             self._write()
+            return batch_id
 
     def get_item(self, item_id: str) -> Optional[dict]:
         return self.data["items"].get(item_id)

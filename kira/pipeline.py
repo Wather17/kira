@@ -262,6 +262,7 @@ class MangaPipeline:
         self.last_failures: List[Dict[str, str]] = []
         self.last_merge_warnings: List[str] = []
         self._last_item_results: List[Dict[str, Union[str, Path, int, float]]] = []
+        self._last_batch_id: Optional[str] = None
         # Tests may inject a deterministic interruption at a durable boundary.
         self._resume_interrupt_hook = None
 
@@ -610,6 +611,7 @@ class MangaPipeline:
         _resume_key: Optional[str] = None,
         _resume_identity: Optional[dict] = None,
         _allow_bundle_expansion: bool = True,
+        _set_batch: bool = True,
     ) -> Dict[str, Union[str, Path, int, float]]:
         """
         Process a single manga archive or image directory.
@@ -624,6 +626,8 @@ class MangaPipeline:
         out_dir.mkdir(parents=True, exist_ok=True)
         if _allow_bundle_expansion:
             self._record_item_results([])
+        if _set_batch:
+            self._last_batch_id = None
 
         if resume:
             from kira.resume import ResumeManifest, input_fingerprint
@@ -668,19 +672,26 @@ class MangaPipeline:
                             chapter_units = []
                             for chapter_item in nested_items:
                                 ch_label = f"{input_path.resolve()}::{chapter_item.stem}"
+                                ch_identity = {
+                                    "source": source_signature,
+                                    "chapter": chapter_item.name,
+                                }
                                 chapter_units.append({
                                     "id": store.unit_id(ch_label),
                                     "label": ch_label,
+                                    "input": ch_identity,
                                 })
-                            store.set_batch({
-                                "input_root": str(input_path.resolve()),
-                                "output_root": str(out_dir.resolve()),
-                                "config": self._resume_config_fingerprint(),
-                                "config_snapshot": self._resume_config_snapshot(),
-                                "source_signature": source_signature,
-                                "units": chapter_units,
-                                "updated": time.time(),
-                            })
+                            self._validate_unique_batch_units(chapter_units)
+                            if _set_batch:
+                                self._last_batch_id = store.set_batch({
+                                    "input_root": str(input_path.resolve()),
+                                    "output_root": str(out_dir.resolve()),
+                                    "config": self._resume_config_fingerprint(),
+                                    "config_snapshot": self._resume_config_snapshot(),
+                                    "source_signature": source_signature,
+                                    "units": chapter_units,
+                                    "updated": time.time(),
+                                })
                             chapter_tasks = [
                                 (lambda ch=chapter_item: self.process_item(
                                     ch,
@@ -693,6 +704,7 @@ class MangaPipeline:
                                         "chapter": ch.name,
                                     },
                                     _allow_bundle_expansion=False,
+                                    _set_batch=False,
                                 ))
                                 for chapter_item in nested_items
                             ]
@@ -716,23 +728,30 @@ class MangaPipeline:
                         volume_units = []
                         for volume_file in volume_files:
                             vol_label = f"{input_path.resolve()}::{volume_file.stem}"
+                            vp = plan_by_output.get(volume_file.stem, {})
                             volume_units.append({
                                 "id": store.unit_id(vol_label),
                                 "label": vol_label,
-                                "volume_plan": plan_by_output.get(volume_file.stem, {}),
+                                "input": {
+                                    "source": source_signature,
+                                    "volume": vp,
+                                },
+                                "volume_plan": vp,
                             })
-                        store.set_batch({
-                            "input_root": str(input_path.resolve()),
-                            "output_root": str(out_dir.resolve()),
-                            "config": self._resume_config_fingerprint(),
-                            "config_snapshot": self._resume_config_snapshot(),
-                            "source_signature": source_signature,
-                            "grouping_mapping": last_mapping,
-                            "grouping_mapping_source": mapping_source,
-                            "grouping_plan": last_plan,
-                            "units": volume_units,
-                            "updated": time.time(),
-                        })
+                        self._validate_unique_batch_units(volume_units)
+                        if _set_batch:
+                            self._last_batch_id = store.set_batch({
+                                "input_root": str(input_path.resolve()),
+                                "output_root": str(out_dir.resolve()),
+                                "config": self._resume_config_fingerprint(),
+                                "config_snapshot": self._resume_config_snapshot(),
+                                "source_signature": source_signature,
+                                "grouping_mapping": last_mapping,
+                                "grouping_mapping_source": mapping_source,
+                                "grouping_plan": last_plan,
+                                "units": volume_units,
+                                "updated": time.time(),
+                            })
                         volume_tasks = [
                             (lambda vf=volume_file, vp=plan_by_output.get(volume_file.stem, {}): self.process_item(
                                 vf,
@@ -745,6 +764,7 @@ class MangaPipeline:
                                     "volume": vp,
                                 },
                                 _allow_bundle_expansion=False,
+                                _set_batch=False,
                             ))
                             for volume_file in volume_files
                         ]
@@ -758,14 +778,14 @@ class MangaPipeline:
                 finally:
                     shutil.rmtree(probe_root, ignore_errors=True)
 
-            if _resume_key is None and _resume_source is None:
-                store.set_batch({
+            if _set_batch and _resume_key is None and _resume_source is None:
+                self._last_batch_id = store.set_batch({
                     "input_root": str(input_path.resolve()),
                     "output_root": str(out_dir.resolve()),
                     "config": self._resume_config_fingerprint(),
                     "config_snapshot": self._resume_config_snapshot(),
                     "source_signature": input_fingerprint(source_path),
-                    "units": [{"id": store.unit_id(label), "label": label}],
+                    "units": [{"id": store.unit_id(label), "label": label, "input": fingerprint}],
                     "updated": time.time(),
                 })
 
@@ -967,6 +987,31 @@ class MangaPipeline:
                 + " / ".join(collisions)
             )
 
+    @staticmethod
+    def _validate_unique_batch_units(units: List[dict]) -> None:
+        from kira.resume import ResumeError
+
+        seen_ids: set[str] = set()
+        seen_labels: set[str] = set()
+        stems: Dict[str, List[str]] = {}
+        for unit in units:
+            item_id = unit.get("id")
+            label = str(unit.get("label") or item_id or "")
+            if not item_id or item_id in seen_ids:
+                raise ResumeError(f"Batch plan contains duplicate unit id: {label}")
+            if label in seen_labels:
+                raise ResumeError(f"Batch plan contains duplicate unit label: {label}")
+            seen_ids.add(item_id)
+            seen_labels.add(label)
+            stem = label.split("::", 1)[-1] if "::" in label else Path(label).stem
+            stems.setdefault(stem, []).append(label)
+        homonyms = [", ".join(labels) for labels in stems.values() if len(labels) > 1]
+        if homonyms:
+            raise ResumeError(
+                "Batch plan contains colliding output titles (homonyms); rename inputs before processing: "
+                + " / ".join(homonyms)
+            )
+
     def _group_directory_items(self, items: List[Path]) -> bool:
         from kira.merger import has_chapter_prefix
 
@@ -1079,6 +1124,17 @@ class MangaPipeline:
                 self._validate_distinct_titles(items)
                 for item in items:
                     add_input(item, signature(item), str(item.resolve()))
+        titles: Dict[str, List[str]] = {}
+        for entry in plan["items"]:
+            titles.setdefault(entry["title"], []).append(f"{entry['input']}::{entry['title']}")
+        homonyms = [", ".join(refs) for refs in titles.values() if len(refs) > 1]
+        if homonyms:
+            from kira.resume import ResumeError
+
+            raise ResumeError(
+                "Batch plan contains colliding output titles (homonyms); rename inputs before processing: "
+                + " / ".join(homonyms)
+            )
         return plan
 
     def process_directory(
@@ -1167,18 +1223,125 @@ class MangaPipeline:
                     items_to_process = volume_files
                     grouped_chapters = True
 
+            execution_entries: List[Dict[str, Any]] = []
+            expected_batch_id: Optional[str] = None
             if resume:
+                from kira.resume import ResumeError
+
                 units = []
                 plan_by_output = {plan["output"]: plan for plan in grouping_plan}
+                bundle_mappings: Dict[str, Any] = {}
+                previous_bundles = previous_batch.get("bundle_mappings") or {}
                 for item in items_to_process:
                     if grouped_chapters or self.auto_merge_mode == "off_single":
                         label = f"{in_path.resolve()}::{item.stem}"
+                        vp = plan_by_output.get(item.stem, {})
+                        identity = (
+                            {"source": source_signature, "volume": vp}
+                            if grouped_chapters
+                            else source_signature
+                        )
+                        unit = {"id": store.unit_id(label), "label": label, "input": identity}
+                        if grouped_chapters:
+                            unit["volume_plan"] = vp
+                        units.append(unit)
+                        execution_entries.append({
+                            "item_path": item,
+                            "label": label,
+                            "identity": identity,
+                        })
+                        continue
+
+                    if (
+                        self.auto_merge_mode != "off_single"
+                        and item.is_file()
+                        and item.suffix.lower() in SUPPORTED_ARCHIVE_EXTS
+                        and item.suffix.lower() != ".pdf"
+                    ):
+                        item_sig = input_fingerprint(item)
+                        probe_root = Path(
+                            tempfile.mkdtemp(prefix="resume_bundle_", dir=str(get_safe_temp_dir("work")))
+                        )
+                        keep_probe = False
+                        try:
+                            probe_extractor = MangaExtractor(temp_dir=probe_root / "extracted")
+                            extracted_path, _raw_images = probe_extractor.extract(item)
+                            nested_items = self._directory_items(extracted_path)
+                            if not get_image_files(extracted_path, recursive=False) and len(nested_items) >= 2:
+                                keep_probe = True
+                                temp_dirs_to_clean.append(probe_root)
+                                if self.auto_merge_mode == "off_chapters":
+                                    for ch in nested_items:
+                                        ch_label = f"{item.resolve()}::{ch.stem}"
+                                        ch_identity = {"source": item_sig, "chapter": ch.name}
+                                        units.append({
+                                            "id": store.unit_id(ch_label),
+                                            "label": ch_label,
+                                            "input": ch_identity,
+                                        })
+                                        execution_entries.append({
+                                            "item_path": ch,
+                                            "label": ch_label,
+                                            "identity": ch_identity,
+                                        })
+                                else:
+                                    prev_b = previous_bundles.get(str(item.resolve())) or {}
+                                    b_saved_mapping = None
+                                    b_saved_source = None
+                                    if prev_b.get("source_signature") == item_sig:
+                                        b_saved_mapping = prev_b.get("grouping_mapping")
+                                        b_saved_source = prev_b.get("grouping_mapping_source")
+                                    volume_files, b_mapping, b_plan, b_source = self._merge_chapters_dir(
+                                        extracted_path,
+                                        probe_root / "merged_volumes",
+                                        mapping_override=b_saved_mapping,
+                                        mapping_source_override=b_saved_source,
+                                        manga_title=self._derive_bundle_title(item),
+                                    )
+                                    bundle_mappings[str(item.resolve())] = {
+                                        "source_signature": item_sig,
+                                        "grouping_mapping": b_mapping,
+                                        "grouping_mapping_source": b_source,
+                                        "grouping_plan": b_plan,
+                                    }
+                                    b_plan_by_output = {plan["output"]: plan for plan in b_plan}
+                                    for vf in volume_files:
+                                        vp = b_plan_by_output.get(vf.stem, {})
+                                        vf_label = f"{item.resolve()}::{vf.stem}"
+                                        vf_identity = {"source": item_sig, "volume": vp}
+                                        units.append({
+                                            "id": store.unit_id(vf_label),
+                                            "label": vf_label,
+                                            "input": vf_identity,
+                                            "volume_plan": vp,
+                                        })
+                                        execution_entries.append({
+                                            "item_path": vf,
+                                            "label": vf_label,
+                                            "identity": vf_identity,
+                                        })
+                                continue
+                        except ResumeError:
+                            raise
+                        except Exception as exc:
+                            print(f"[Kira Pipeline Error] {exc}")
+                            self.last_failures.append({"item": str(item), "error": str(exc)})
+                            return []
+                        finally:
+                            if not keep_probe:
+                                shutil.rmtree(probe_root, ignore_errors=True)
                     else:
-                        label = str(item.resolve())
-                    unit = {"id": store.unit_id(label), "label": label}
-                    if grouped_chapters:
-                        unit["volume_plan"] = plan_by_output.get(item.stem, {})
-                    units.append(unit)
+                        item_sig = input_fingerprint(item)
+
+                    label = str(item.resolve())
+                    units.append({"id": store.unit_id(label), "label": label, "input": item_sig})
+                    execution_entries.append({
+                        "item_path": item,
+                        "label": label,
+                        "identity": item_sig,
+                    })
+
+                self._validate_unique_batch_units(units)
                 batch_snapshot = {
                     "input_root": str(in_path.resolve()),
                     "output_root": str(out_path.resolve()),
@@ -1191,12 +1354,16 @@ class MangaPipeline:
                     "units": units,
                     "updated": time.time(),
                 }
+                if bundle_mappings:
+                    batch_snapshot["bundle_mappings"] = bundle_mappings
             else:
                 store = None
                 batch_snapshot = None
+                for item in items_to_process:
+                    execution_entries.append({"item_path": item, "label": str(item), "identity": None})
 
             print(f"\n==================================================")
-            print(f" Kira Manga Pipeline - Batch Processing ({len(items_to_process)} items)")
+            print(f" Kira Manga Pipeline - Batch Processing ({len(execution_entries)} items)")
             print(f" Input:    {in_path}")
             print(f" Output:   {out_path}")
             print(f" Device:   {self.upscaler.device_str} ({self.gpu_profile.tier}) | Model: {self.upscaler.model_name}")
@@ -1209,13 +1376,15 @@ class MangaPipeline:
             print(f"==================================================\n")
 
             if store is not None:
-                store.set_batch(batch_snapshot)
+                expected_batch_id = store.set_batch(batch_snapshot)
+                self._last_batch_id = expected_batch_id
 
-            is_parallel_batch = self._can_parallelize(len(items_to_process))
-            is_virtual = grouped_chapters or self.auto_merge_mode == "off_single"
-            total_items = len(items_to_process)
+            is_parallel_batch = self._can_parallelize(len(execution_entries))
+            total_items = len(execution_entries)
 
-            def _make_item_task(item_idx: int, item_path: Path):
+            def _make_item_task(item_idx: int, entry: Dict[str, Any]):
+                item_path = entry["item_path"]
+
                 def _run_item():
                     print(f"\n--- Processing Item [{item_idx}/{total_items}]: {item_path.name} ---")
                     self._thread_item_results.items = None
@@ -1226,11 +1395,10 @@ class MangaPipeline:
                             item_path,
                             out_path,
                             resume=True,
-                            _resume_key=(f"{in_path.resolve()}::{item_path.stem}" if is_virtual else str(item_path.resolve())),
-                            _resume_identity=(
-                                {"source": source_signature, "volume": plan_by_output.get(item_path.stem, {})}
-                                if grouped_chapters else (source_signature if self.auto_merge_mode == "off_single" else None)
-                            ),
+                            _resume_key=entry["label"],
+                            _resume_identity=entry["identity"],
+                            _allow_bundle_expansion=False,
+                            _set_batch=False,
                         )
                     else:
                         stat = self.process_item(item_path, out_path)
@@ -1243,19 +1411,19 @@ class MangaPipeline:
                 return _run_item
 
             item_tasks = [
-                _make_item_task(idx, item)
-                for idx, item in enumerate(items_to_process, 1)
+                _make_item_task(idx, entry)
+                for idx, entry in enumerate(execution_entries, 1)
             ]
             per_item_results = self._run_parallel_tasks(
                 item_tasks,
-                item_labels=[str(item) for item in items_to_process],
+                item_labels=[str(entry["item_path"]) for entry in execution_entries],
                 record_failures=True,
             )
             for chunk in per_item_results:
                 results.extend(chunk)
             if zip_batch and not self.last_failures:
                 try:
-                    results.append(self.create_batch_zip(out_path))
+                    results.append(self.create_batch_zip(out_path, expected_batch_id=expected_batch_id))
                 except (OSError, RuntimeError) as exc:
                     self.last_failures.append({"item": "Batch ZIP", "error": str(exc)})
                     raise
@@ -1307,7 +1475,12 @@ class MangaPipeline:
         except zipfile.BadZipFile as exc:
             raise ResumeError(f"Batch ZIP is invalid: {path}: {exc}") from exc
 
-    def create_batch_zip(self, output_dir: Union[str, Path]) -> Dict[str, Union[str, Path, int, float]]:
+    def create_batch_zip(
+        self,
+        output_dir: Union[str, Path],
+        *,
+        expected_batch_id: Optional[str] = None,
+    ) -> Dict[str, Union[str, Path, int, float]]:
         """Package only verified final artifacts from a fully completed batch."""
         from datetime import datetime, timezone
         from kira.resume import ResumeError, ResumeManifest, _sha256_file, validate_artifact
@@ -1321,6 +1494,10 @@ class MangaPipeline:
             # holding it so other volumes can continue to checkpoint.
             with store.locked():
                 snapshot_batch = store.data.get("batch") or {}
+                if expected_batch_id is not None and snapshot_batch.get("id") != expected_batch_id:
+                    raise ResumeError(
+                        "Active batch plan changed before ZIP creation; refusing to package another execution's batch"
+                    )
                 snapshot_units = list(snapshot_batch.get("units") or [])
                 snapshot_records = {
                     unit.get("id"): store.get_item(unit.get("id")) for unit in snapshot_units
@@ -1353,9 +1530,15 @@ class MangaPipeline:
             batch = store.data.get("batch")
             if not isinstance(batch, dict) or not batch.get("id"):
                 raise ResumeError("No resumable batch plan exists; run with --resume or --zip-batch")
+            if expected_batch_id is not None and batch.get("id") != expected_batch_id:
+                raise ResumeError(
+                    "Active batch plan changed before ZIP creation; refusing to package another execution's batch"
+                )
             units = batch.get("units")
             if not isinstance(units, list) or not units:
                 raise ResumeError("Current batch has no planned volume artifacts")
+            self._validate_unique_batch_units(units)
+            expected_config = batch.get("config")
 
             artifacts = []
             for unit in units:
@@ -1367,6 +1550,10 @@ class MangaPipeline:
                     raise ResumeError(f"Batch is incomplete or contains an incompatible fallback: {unit.get('label', item_id)}")
                 if record.get("fallback") or record.get("effective_format") != record.get("requested_format"):
                     raise ResumeError(f"Batch contains a fallback artifact, not the requested book format: {unit.get('label', item_id)}")
+                if expected_config is not None and record.get("config") != expected_config:
+                    raise ResumeError(f"Batch volume config differs from active batch plan: {unit.get('label', item_id)}")
+                if "input" in unit and unit["input"] is not None and record.get("input") != unit["input"]:
+                    raise ResumeError(f"Batch volume input identity differs from active batch plan: {unit.get('label', item_id)}")
                 if self.remote_verifier is not None and not record.get("remote_confirmation"):
                     raise ResumeError(f"Batch volume lacks remote Drive confirmation: {unit.get('label', item_id)}")
                 if self.remote_verifier is not None:
