@@ -132,12 +132,13 @@ class MangaPipeline:
         self,
         # Upscaler params
         model_name: str = 'RealESRGAN_x4plus_anime_6B',
-        scale: int = 4,
+        scale: Optional[int] = None,
         tile: int = 400,
         half: Optional[bool] = None,
         device: Optional[str] = None,
         grayscale: bool = False,
         max_dimension: Optional[int] = 2400,
+        weights_path: Optional[Union[str, Path]] = None,
         # Kindle Converter params
         kindle_profile: str = 'K11',
         output_format: str = 'EPUB',
@@ -224,6 +225,7 @@ class MangaPipeline:
             grayscale=grayscale,
             auto_levels=auto_levels,
             max_dimension=max_dimension,
+            weights_path=weights_path,
             verbose=verbose,
             workers=workers,
             governor=self.resource_governor,
