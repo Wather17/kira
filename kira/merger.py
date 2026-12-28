@@ -228,19 +228,26 @@ class VolumeMerger:
         Format: { 1: [1, 2, 3, 4], 2: [5, 6, 7, 8, 9], ... }
         """
         if isinstance(mapping_source, dict):
-            return {int(k): [int(c) for c in v] for k, v in mapping_source.items()}
-
-        mapping_path = Path(mapping_source)
-        if not mapping_path.exists():
-            raise FileNotFoundError(f"Mapping file not found: {mapping_path}")
-
-        content = mapping_path.read_text(encoding='utf-8')
-        if mapping_path.suffix.lower() in ('.yaml', '.yml'):
-            raw_dict = yaml.safe_load(content)
+            raw_dict = mapping_source
         else:
-            raw_dict = json.loads(content)
+            mapping_path = Path(mapping_source)
+            if not mapping_path.exists():
+                raise FileNotFoundError(f"Mapping file not found: {mapping_path}")
 
-        return {int(k): [int(c) for c in v] for k, v in raw_dict.items()}
+            content = mapping_path.read_text(encoding='utf-8')
+            if mapping_path.suffix.lower() in ('.yaml', '.yml'):
+                raw_dict = yaml.safe_load(content)
+            else:
+                raw_dict = json.loads(content)
+
+        if not isinstance(raw_dict, dict):
+            raise ValueError(f"Invalid volume mapping format: expected object/dict, got {type(raw_dict).__name__}")
+        normalized: Dict[int, List[int]] = {}
+        for k, v in raw_dict.items():
+            if not isinstance(v, (list, tuple)) or any(isinstance(c, bool) for c in v):
+                raise ValueError(f"Invalid chapter list for volume {k!r}: expected list of chapter numbers")
+            normalized[int(k)] = [int(c) for c in v]
+        return normalized
 
     def find_chapter_files(self, chapters_dir: Path, chapter_num: Union[int, float]) -> List[Path]:
         """Locate file(s) or folder(s) matching chapter number (e.g. 'Ch. 1', 'ch_01', 'Ch. 13.5', '#013', '(013)').

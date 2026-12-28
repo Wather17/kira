@@ -51,7 +51,7 @@ kira process [OPÇÕES]
 | `--max-dim` | `INT` | `2400` | Tamanho máximo do lado mais longo de uma página ampliada, em pixels. |
 | `--keep-cbz / --no-cbz` | `FLAG` | `True` | Guarda um CBZ intermediário com as imagens ampliadas quando o formato principal é outro. |
 | `--auto-merge-mode` | `official \| chunks \| off_chapters \| off_single` | `official` | Política de agrupamento de capítulos/bundles (`official` falha explicitamente se gerar 0 volumes sem fallback). |
-| `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. |
+| `--volume-mapping` | `TEXT` | `None` | Caminho para arquivo JSON/YAML customizado de divisão de volumes. Em modo `official` com `--resume`, o arquivo informado na execução atual prevalece sobre o mapa salvo; o mapa salvo só é reutilizado no caminho automático (quando o lote anterior não usou `--volume-mapping`). Alterações que mudam os capítulos planejados de uma saída já existente geram conflito preservando o arquivo original. |
 | `--chapters-per-volume` | `INT` | `0` | Capítulos por volume no modo `chunks` (ou como fallback no modo `official`). |
 | `--allow-estimated-fallback / --no-estimated-fallback` | `FLAG` | `False` | Permite agrupamento estimado via metadados quando `official` não encontrar divisão. |
 | `--size-guard-mode` | `CHOICE` | `auto` | Política de tamanho de EPUB: `auto`, `compress`, `warn` ou `off`. |

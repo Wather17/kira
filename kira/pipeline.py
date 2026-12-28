@@ -531,6 +531,36 @@ class MangaPipeline:
             return stem
         return None
 
+    def _saved_auto_mapping(
+        self,
+        previous_batch: Optional[dict],
+        input_root: Path,
+        source_signature: Optional[dict],
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        """Return a saved grouping mapping only for automatic official-mode resumes."""
+        if self.auto_merge_mode != "official" or self.volume_mapping is not None:
+            return None, None
+        if not isinstance(previous_batch, dict):
+            return None, None
+        prev_auto_merge = (previous_batch.get("config_snapshot") or {}).get("auto_merge") or {}
+        if prev_auto_merge.get("volume_mapping") is not None:
+            return None, None
+        resolved_root = str(input_root.resolve())
+        if (
+            previous_batch.get("input_root") == resolved_root
+            and previous_batch.get("source_signature") == source_signature
+            and previous_batch.get("grouping_mapping")
+        ):
+            return previous_batch["grouping_mapping"], previous_batch.get("grouping_mapping_source")
+        prev_bundle = (previous_batch.get("bundle_mappings") or {}).get(resolved_root)
+        if (
+            isinstance(prev_bundle, dict)
+            and prev_bundle.get("source_signature") == source_signature
+            and prev_bundle.get("grouping_mapping")
+        ):
+            return prev_bundle["grouping_mapping"], prev_bundle.get("grouping_mapping_source")
+        return None, None
+
     def _merge_chapters_dir(
         self,
         chapters_dir: Path,
@@ -543,7 +573,7 @@ class MangaPipeline:
         from kira.merger import VolumeMerger
 
         merger = VolumeMerger(manga_title=manga_title)
-        mapping = mapping_override if mapping_override is not None else self._resolved_volume_mapping()
+        mapping = self._resolved_volume_mapping() if self.volume_mapping is not None else mapping_override
         try:
             sig_params = inspect.signature(merger.merge_all_volumes).parameters
         except (TypeError, ValueError):
@@ -652,14 +682,9 @@ class MangaPipeline:
             ):
                 previous_batch = store.data.get("batch") or {}
                 source_signature = input_fingerprint(input_path)
-                saved_mapping = None
-                saved_mapping_source = None
-                if (
-                    previous_batch.get("input_root") == str(input_path.resolve())
-                    and previous_batch.get("source_signature") == source_signature
-                ):
-                    saved_mapping = previous_batch.get("grouping_mapping")
-                    saved_mapping_source = previous_batch.get("grouping_mapping_source")
+                saved_mapping, saved_mapping_source = self._saved_auto_mapping(
+                    previous_batch, input_path, source_signature
+                )
                 probe_root = Path(tempfile.mkdtemp(prefix="resume_bundle_", dir=str(get_safe_temp_dir("work"))))
                 try:
                     probe_extractor = MangaExtractor(temp_dir=probe_root / "extracted")
@@ -1056,13 +1081,13 @@ class MangaPipeline:
             merger = VolumeMerger(manga_title=manga_title)
             mapping = self._resolved_volume_mapping()
             mapping_source = None
-            if (
-                previous.get("input_root") == str(original.resolve())
-                and previous.get("source_signature") == original_signature
-                and previous.get("grouping_mapping")
-            ):
-                mapping = previous["grouping_mapping"]
-                mapping_source = previous.get("grouping_mapping_source")
+            if mapping is None:
+                saved_mapping, saved_source = self._saved_auto_mapping(
+                    previous, original, original_signature
+                )
+                if saved_mapping:
+                    mapping = saved_mapping
+                    mapping_source = saved_source
             volumes = merger.plan_volumes(
                 directory, mapping=mapping, mode=self.auto_merge_mode,
                 chapters_per_volume=self.chapters_per_volume,
@@ -1180,12 +1205,9 @@ class MangaPipeline:
             store = ResumeManifest(out_path)
             source_signature = input_fingerprint(in_path)
             previous_batch = store.data.get("batch") or {}
-            if (
-                previous_batch.get("input_root") == str(in_path.resolve())
-                and previous_batch.get("source_signature") == source_signature
-            ):
-                saved_mapping = previous_batch.get("grouping_mapping")
-                saved_mapping_source = previous_batch.get("grouping_mapping_source")
+            saved_mapping, saved_mapping_source = self._saved_auto_mapping(
+                previous_batch, in_path, source_signature
+            )
 
         # Check if the folder contains loose chapters that should be merged/combined
         grouped_chapters = False
@@ -1233,7 +1255,6 @@ class MangaPipeline:
                 units = []
                 plan_by_output = {plan["output"]: plan for plan in grouping_plan}
                 bundle_mappings: Dict[str, Any] = {}
-                previous_bundles = previous_batch.get("bundle_mappings") or {}
                 for item in items_to_process:
                     if grouped_chapters or self.auto_merge_mode == "off_single":
                         label = f"{in_path.resolve()}::{item.stem}"
@@ -1287,12 +1308,9 @@ class MangaPipeline:
                                             "identity": ch_identity,
                                         })
                                 else:
-                                    prev_b = previous_bundles.get(str(item.resolve())) or {}
-                                    b_saved_mapping = None
-                                    b_saved_source = None
-                                    if prev_b.get("source_signature") == item_sig:
-                                        b_saved_mapping = prev_b.get("grouping_mapping")
-                                        b_saved_source = prev_b.get("grouping_mapping_source")
+                                    b_saved_mapping, b_saved_source = self._saved_auto_mapping(
+                                        previous_batch, item, item_sig
+                                    )
                                     volume_files, b_mapping, b_plan, b_source = self._merge_chapters_dir(
                                         extracted_path,
                                         probe_root / "merged_volumes",
