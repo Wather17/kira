@@ -676,5 +676,45 @@ def _print_summary(stats_list):
     console.print(table)
 
 
+@cli.command(name="inspect-pages")
+@click.option("-i", "--input", "input_path", required=True, type=click.Path(exists=True, path_type=Path), help="Input directory, CBZ/ZIP/CBR/RAR/PDF archive, or EPUB (read-only).")
+@click.option("-o", "--output", "output_dir", required=True, type=click.Path(path_type=Path), help="Directory where report.json and review.html will be saved.")
+@click.option("--min-repeats", default=2, show_default=True, type=click.IntRange(min=2), help="Minimum occurrences to report a repeated full/half-page cluster.")
+@click.option("--min-footer-repeats", default=3, show_default=True, type=click.IntRange(min=2), help="Minimum occurrences to report a repeated bottom-20% footer cluster.")
+@click.option("--hamming-threshold", default=6, show_default=True, type=click.IntRange(min=0), help="Maximum dHash Hamming distance for full/half-page clustering.")
+def inspect_pages_cmd(
+    input_path: Path,
+    output_dir: Path,
+    min_repeats: int,
+    min_footer_repeats: int,
+    hamming_threshold: int,
+):
+    """Inspect manga pages locally (CPU, read-only) for credits, QR codes, and blank pages."""
+    from kira.page_inspector import inspect_pages, write_review_report
+
+    try:
+        report, thumbs = inspect_pages(
+            input_path,
+            min_repeats=min_repeats,
+            min_footer_repeats=min_footer_repeats,
+            hamming_threshold=hamming_threshold,
+        )
+        report_path, html_path = write_review_report(report, thumbs, output_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    summary = report["summary"]
+    table = Table(title="Kira Page Inspection Summary", border_style="cyan")
+    table.add_column("Metric", style="bold white")
+    table.add_column("Value", style="green", justify="right")
+    table.add_row("Pages analyzed", str(report["page_count"]))
+    table.add_row("Clusters found", str(summary["clusters"]))
+    table.add_row("Suspect pages", str(summary["suspect_pages"]))
+    table.add_row("Protected matches", str(summary["protected_matches"]))
+    console.print(table)
+    console.print(f"Report JSON: {report_path}", markup=False)
+    console.print(f"Review HTML: {html_path}", markup=False)
+
+
 if __name__ == "__main__":
     cli()
