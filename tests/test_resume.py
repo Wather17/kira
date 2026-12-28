@@ -23,7 +23,7 @@ def _make_input(tmp_path: Path, title: str = "Sample") -> Path:
     return source
 
 
-def _pipeline(*, output_format="CBZ", grayscale=False, keep_cbz=False):
+def _pipeline(*, output_format="CBZ", grayscale=False, keep_cbz=False, auto_merge_mode="official", volume_mapping=None):
     pipeline = MangaPipeline(
         device="cpu",
         kindle_profile="KPW5",
@@ -31,6 +31,8 @@ def _pipeline(*, output_format="CBZ", grayscale=False, keep_cbz=False):
         grayscale=grayscale,
         keep_upscaled_cbz=keep_cbz,
         workers=1,
+        auto_merge_mode=auto_merge_mode,
+        volume_mapping=volume_mapping,
     )
     calls = {"upscale": 0}
 
@@ -629,3 +631,143 @@ def test_interruption_after_local_completed_reconciles_without_reconversion(tmp_
     assert result["resume_state"] == "skipped"
     assert verifier.final_reads == 1
     assert calls["upscale"] == 1
+
+
+def _seed_chapters_dir(tmp_path: Path, count: int = 2, name: str = "MySeries") -> Path:
+    chapters = tmp_path / name
+    chapters.mkdir(parents=True, exist_ok=True)
+    for idx in range(1, count + 1):
+        ch_pages = tmp_path / f"src_{name}_ch{idx}"
+        ch_pages.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (12, 18), (idx * 30 % 255, 50, 90)).save(ch_pages / "page_01.jpg")
+        create_cbz_archive(ch_pages, chapters / f"{name}_Ch{idx:02d}.cbz")
+    return chapters
+
+
+def _stub_offline_providers(monkeypatch):
+    from kira.providers import OnlineMangaProvider
+
+    monkeypatch.setattr(OnlineMangaProvider, "search_manga_metadata", classmethod(lambda cls, t: None))
+    monkeypatch.setattr(OnlineMangaProvider, "fetch_volume_covers", classmethod(lambda cls, t: {}))
+    monkeypatch.setattr(OnlineMangaProvider, "download_image", classmethod(lambda cls, u, p: False))
+
+
+def test_edited_explicit_mapping_file_updates_plan_and_preserves_conflicting_output(tmp_path, monkeypatch):
+    _stub_offline_providers(monkeypatch)
+    chapters = _seed_chapters_dir(tmp_path, count=2, name="DemoSeries")
+    output = tmp_path / "out"
+    mapping_file = tmp_path / "plan.json"
+    mapping_file.write_text(json.dumps({"1": [1], "2": [2]}), encoding="utf-8")
+
+    pipeline, calls = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    first = pipeline.process_directory(chapters, output, resume=True)
+    assert len(first) == 2
+    assert calls["upscale"] == 2
+    vol1_path = Path(first[0]["output"])
+    vol1_bytes = vol1_path.read_bytes()
+
+    # Whitespace/key-order-only edit preserves checkpoints and skips cleanly.
+    mapping_file.write_text('{\n  "2": [2],\n  "1": [1]\n}\n', encoding="utf-8")
+    p_same, calls_same = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    same_plan = p_same.plan_batch(chapters, output, resume=True)
+    assert [item["action"] for item in same_plan["items"]] == ["skip (resume)", "skip (resume)"]
+    res_same = p_same.process_directory(chapters, output, resume=True)
+    assert all(item["resume_state"] == "skipped" for item in res_same)
+    assert calls_same["upscale"] == 0
+
+    # Changing logical plan (Vol 1 absorbs Ch 2) must be honored in dry-run and execution.
+    mapping_file.write_text(json.dumps({"1": [1, 2]}), encoding="utf-8")
+    p_edit, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    edited_plan = p_edit.plan_batch(chapters, output, resume=True)
+    assert len(edited_plan["items"]) == 1
+    assert edited_plan["items"][0]["chapters"] == ["DemoSeries_Ch01.cbz", "DemoSeries_Ch02.cbz"]
+    assert edited_plan["items"][0]["action"] == "process"
+
+    p_edit.process_directory(chapters, output, resume=True)
+    assert p_edit.last_failures
+    assert "Input or configuration changed" in p_edit.last_failures[0]["error"]
+    assert "preserving it" in p_edit.last_failures[0]["error"]
+    assert vol1_path.read_bytes() == vol1_bytes
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    assert len(manifest["batch"]["units"]) == 1
+
+
+def test_partial_mapping_edit_reuses_unchanged_volume_and_conflicts_changed_volume(tmp_path, monkeypatch):
+    _stub_offline_providers(monkeypatch)
+    chapters = _seed_chapters_dir(tmp_path, count=3, name="TriSeries")
+    output = tmp_path / "out"
+    mapping_file = tmp_path / "plan.json"
+    mapping_file.write_text(json.dumps({"1": [1], "2": [2], "3": [3]}), encoding="utf-8")
+
+    pipeline, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    first = pipeline.process_directory(chapters, output, resume=True)
+    assert len(first) == 3
+    vol2_path = Path(first[1]["output"])
+    vol2_bytes = vol2_path.read_bytes()
+
+    # Keep Vol 1 identical, merge Ch 3 into Vol 2.
+    mapping_file.write_text(json.dumps({"1": [1], "2": [2, 3]}), encoding="utf-8")
+    p2, calls2 = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    plan = p2.plan_batch(chapters, output, resume=True)
+    assert [item["action"] for item in plan["items"]] == ["skip (resume)", "process"]
+
+    results = p2.process_directory(chapters, output, resume=True)
+    assert len(results) == 1
+    assert results[0]["resume_state"] == "skipped"
+    assert calls2["upscale"] == 0
+    assert p2.last_failures
+    assert vol2_path.read_bytes() == vol2_bytes
+
+
+def test_invalid_or_missing_explicit_mapping_errors_even_with_saved_manifest(tmp_path, monkeypatch):
+    _stub_offline_providers(monkeypatch)
+    chapters = _seed_chapters_dir(tmp_path, count=2, name="ErrSeries")
+    output = tmp_path / "out"
+    mapping_file = tmp_path / "plan.yaml"
+    mapping_file.write_text("1: [1]\n2: [2]\n", encoding="utf-8")
+
+    pipeline, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    assert len(pipeline.process_directory(chapters, output, resume=True)) == 2
+
+    # Corrupt YAML fails in both dry-run and execution.
+    mapping_file.write_text("- not-a-dict\n", encoding="utf-8")
+    p_bad, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    with pytest.raises(ValueError, match="Invalid volume mapping format"):
+        p_bad.plan_batch(chapters, output, resume=True)
+    p_bad.process_directory(chapters, output, resume=True)
+    assert p_bad.last_failures
+    assert "Invalid volume mapping format" in p_bad.last_failures[0]["error"]
+
+    # Missing file fails in both dry-run and execution.
+    mapping_file.unlink()
+    p_missing, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    with pytest.raises(FileNotFoundError):
+        p_missing.plan_batch(chapters, output, resume=True)
+    p_missing.process_directory(chapters, output, resume=True)
+    assert p_missing.last_failures
+    assert "Mapping file not found" in p_missing.last_failures[0]["error"]
+
+
+def test_explicit_mapping_is_not_reused_as_automatic_mapping_on_later_resume(tmp_path, monkeypatch):
+    _stub_offline_providers(monkeypatch)
+    chapters = _seed_chapters_dir(tmp_path, count=2, name="AutoCheck")
+    output = tmp_path / "out"
+    mapping_file = tmp_path / "plan.json"
+    mapping_file.write_text(json.dumps({"1": [1], "2": [2]}), encoding="utf-8")
+
+    p_explicit, _ = _pipeline(auto_merge_mode="official", volume_mapping=mapping_file)
+    assert len(p_explicit.process_directory(chapters, output, resume=True)) == 2
+
+    manifest = json.loads((output / ".kira" / "resume-manifest.json").read_text())
+    p_auto, _ = _pipeline(auto_merge_mode="official", volume_mapping=None)
+    saved, _ = p_auto._saved_auto_mapping(
+        manifest["batch"], chapters, manifest["batch"]["source_signature"]
+    )
+    assert saved is None
+
+    # Whereas an automatic batch's saved mapping IS reused for the same source & signature.
+    manifest["batch"]["config_snapshot"]["auto_merge"]["volume_mapping"] = None
+    saved_auto, _ = p_auto._saved_auto_mapping(
+        manifest["batch"], chapters, manifest["batch"]["source_signature"]
+    )
+    assert saved_auto == {"1": [1], "2": [2]}
