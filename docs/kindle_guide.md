@@ -68,9 +68,18 @@ EPUB sem imagens vinculadas pela spine não é reportado como aprovação.
 
 Com Firefox ou Chromium instalado, são salvas capturas aproximadas no viewport
 K11 (1072 × 1448). Isso não emula firmware Kindle, tela e-ink ou conversão do
-Send to Kindle. Se a renderização falhar ou o navegador não estiver instalado,
-o relatório registra `inconclusive` e o motivo. Nenhuma imagem é enviada a
-serviços externos.
+Send to Kindle. Para garantir execução offline, o preview injeta uma política
+CSP restritiva nas cópias temporárias do XHTML (`default-src 'none'`, permitindo
+apenas `img`, CSS e fontes locais do próprio EPUB), remove elementos ativos e
+referências externas (`http://`, `https://`, `//`, `file://` fora da extração,
+`@import`/`url()` externos) e executa o navegador em perfil temporário isolado
+sem rede/JavaScript (Firefox via `user.js` offline com proxy bloqueado;
+Chromium via `--host-resolver-rules=MAP * ~NOTFOUND`, `--no-proxy-server` e
+`--blink-settings=scriptEnabled=false`). O relatório registra os detalhes em
+`preview.isolation_policy`. Se a renderização falhar, o navegador não estiver
+instalado ou não suportar isolamento offline verificável, o preview é marcado
+como `inconclusive` preservando toda a auditoria estrutural. Nenhuma imagem é
+enviada a serviços externos.
 
 ## 2. Como Enviar os Mangás para o seu Kindle
 

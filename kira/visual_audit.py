@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import posixpath
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,24 @@ from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from PIL import Image, ImageChops, ImageStat
+
+PREVIEW_CSP = (
+    "default-src 'none'; "
+    "img-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "font-src 'self'; "
+    "script-src 'none'; "
+    "connect-src 'none'; "
+    "frame-src 'none'; "
+    "object-src 'none'; "
+    "media-src 'none'; "
+    "form-action 'none'; "
+    "base-uri 'none';"
+)
+_BLOCKED_TAGS = {"script", "iframe", "object", "embed", "base", "applet"}
+_URL_ATTRS = ("src", "href", "{http://www.w3.org/1999/xlink}href", "poster")
+_CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)([^'\")]+)\1\s*\)", re.IGNORECASE)
+_CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*(['\"]?)([^'\")]+)\1\s*\)|(['\"])([^'\"]+)\3)[^;]*;", re.IGNORECASE)
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container",
@@ -183,38 +202,215 @@ def _compare(source: Image.Image, target: Image.Image) -> tuple[dict, list[str]]
     return {"normalized_mae": round(mae, 6), "source_content_bbox": box_a, "epub_content_bbox": box_b, "suspected_clipped_edges": lost_edges}, findings
 
 
+def _is_allowed_local_ref(ref: str, base_file: Path, root: Path) -> bool:
+    stripped = ref.strip()
+    if not stripped or stripped.startswith("#"):
+        return True
+    parsed = urlsplit(stripped)
+    scheme = parsed.scheme.lower()
+    if scheme == "data":
+        return parsed.path.lower().startswith("image/")
+    if scheme or parsed.netloc or stripped.startswith("//"):
+        return False
+    local_rel = unquote(parsed.path)
+    if not local_rel:
+        return True
+    try:
+        resolved = (base_file.parent / local_rel).resolve()
+        resolved.relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _sanitize_css_text(css_text: str, base_file: Path, root: Path) -> tuple[str, list[str]]:
+    blocked: list[str] = []
+
+    def _replace_import(match: re.Match) -> str:
+        target = match.group(2) or match.group(4) or ""
+        if _is_allowed_local_ref(target, base_file, root):
+            return match.group(0)
+        blocked.append(target)
+        return ""
+
+    def _replace_url(match: re.Match) -> str:
+        target = match.group(2)
+        if _is_allowed_local_ref(target, base_file, root):
+            return match.group(0)
+        blocked.append(target)
+        return "none"
+
+    sanitized = _CSS_IMPORT_RE.sub(_replace_import, css_text)
+    sanitized = _CSS_URL_RE.sub(_replace_url, sanitized)
+    return sanitized, blocked
+
+
+def _prepare_isolated_xhtml(raw_bytes: bytes, page_path: Path, root: Path) -> tuple[bytes, list[str]]:
+    """Sanitize a temporary XHTML copy for offline preview and inject strict CSP."""
+    blocked: list[str] = []
+    ET.register_namespace("", "http://www.w3.org/1999/xhtml")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    ET.register_namespace("svg", "http://www.w3.org/2000/svg")
+    document = ET.fromstring(raw_bytes)
+    xhtml_ns = "{http://www.w3.org/1999/xhtml}" if document.tag.startswith("{http://www.w3.org/1999/xhtml}") else ""
+
+    def _local_tag(node: ET.Element) -> str:
+        return node.tag.rsplit("}", 1)[-1].lower()
+
+    # Remove active/embedding elements and refresh redirects.
+    for parent in list(document.iter()):
+        for child in list(parent):
+            tag = _local_tag(child)
+            if tag in _BLOCKED_TAGS:
+                blocked.append(f"<{tag}>")
+                parent.remove(child)
+            elif tag == "meta" and (child.get("http-equiv") or "").strip().lower() in {
+                "refresh", "content-security-policy",
+            }:
+                blocked.append(f"<meta http-equiv={child.get('http-equiv')}>")
+                parent.remove(child)
+
+    for node in document.iter():
+        for attr in list(node.attrib):
+            if attr.lower().startswith("on"):
+                blocked.append(f"@{attr}")
+                del node.attrib[attr]
+        for attr in _URL_ATTRS:
+            value = node.get(attr)
+            if value is not None and not _is_allowed_local_ref(value, page_path, root):
+                blocked.append(value)
+                del node.attrib[attr]
+        if "style" in node.attrib:
+            css_clean, css_blocked = _sanitize_css_text(node.attrib["style"], page_path, root)
+            node.attrib["style"] = css_clean
+            blocked.extend(css_blocked)
+        if _local_tag(node) == "style" and node.text:
+            css_clean, css_blocked = _sanitize_css_text(node.text, page_path, root)
+            node.text = css_clean
+            blocked.extend(css_blocked)
+
+    head = next((child for child in document if _local_tag(child) == "head"), None)
+    if head is None:
+        head = ET.Element(f"{xhtml_ns}head")
+        document.insert(0, head)
+    csp_meta = ET.Element(
+        f"{xhtml_ns}meta",
+        {"http-equiv": "Content-Security-Policy", "content": PREVIEW_CSP},
+    )
+    head.insert(0, csp_meta)
+    return ET.tostring(document, encoding="utf-8", xml_declaration=True), blocked
+
+
+def _configure_browser_isolation(
+    browser: str,
+    profile_dir: Path,
+    width: int,
+    height: int,
+    target: Path,
+    page_uri: str,
+) -> tuple[list[str], str]:
+    """Build headless browser args that enforce verifiable offline isolation."""
+    name = Path(browser).name.lower()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    if "firefox" in name:
+        user_js = profile_dir / "user.js"
+        user_js.write_text(
+            "\n".join([
+                'user_pref("browser.offline", true);',
+                'user_pref("javascript.enabled", false);',
+                'user_pref("network.proxy.type", 1);',
+                'user_pref("network.proxy.http", "127.0.0.1");',
+                'user_pref("network.proxy.http_port", 0);',
+                'user_pref("network.proxy.ssl", "127.0.0.1");',
+                'user_pref("network.proxy.ssl_port", 0);',
+                'user_pref("network.proxy.socks", "127.0.0.1");',
+                'user_pref("network.proxy.socks_port", 0);',
+                'user_pref("network.proxy.no_proxies_on", "");',
+                'user_pref("network.dns.disablePrefetch", true);',
+                'user_pref("network.prefetch-next", false);',
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        args = [
+            browser,
+            "--headless",
+            "-profile", str(profile_dir),
+            "--window-size", f"{width},{height}",
+            "--screenshot", str(target),
+            page_uri,
+        ]
+        return args, "firefox-offline-profile"
+
+    if any(token in name for token in ("chromium", "chrome")):
+        args = [
+            browser,
+            "--headless",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-proxy-server",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--disable-extensions",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--blink-settings=scriptEnabled=false",
+            f"--user-data-dir={profile_dir}",
+            f"--window-size={width},{height}",
+            f"--screenshot={target}",
+            page_uri,
+        ]
+        return args, "chromium-offline-flags"
+
+    raise AuditError(f"Browser does not support verifiable offline isolation: {name}")
+
+
 def _render_preview(epub_path: Path, spine: list[str], image_map: dict[str, str], output: Path, width: int, height: int) -> dict:
     browser = shutil.which("firefox") or shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    policy = {"csp": PREVIEW_CSP, "browser_mode": None, "blocked_references": []}
     if not browser:
-        return {"status": "inconclusive", "reason": "No supported headless browser found", "captures": []}
+        return {"status": "inconclusive", "reason": "No supported headless browser found", "captures": [], "isolation_policy": policy}
     captures = []
     # Render the actual spine XHTML from an isolated, temporary extraction.
     # This remains an approximation, never a device compatibility verdict.
     try:
-        with tempfile.TemporaryDirectory(prefix="kira-audit-") as temp:
+        with tempfile.TemporaryDirectory(prefix="kira-audit-") as temp, tempfile.TemporaryDirectory(prefix="kira-audit-profile-") as profile_tmp:
             root = Path(temp)
+            profile_dir = Path(profile_tmp)
             with zipfile.ZipFile(epub_path) as archive:
                 for info in archive.infolist():
                     name = _safe_member(info.filename)
                     if not info.is_dir():
                         target_path = root / name
                         target_path.parent.mkdir(parents=True, exist_ok=True)
-                        target_path.write_bytes(archive.read(info))
+                        raw = archive.read(info)
+                        if target_path.suffix.lower() == ".css":
+                            cleaned, css_blocked = _sanitize_css_text(
+                                raw.decode("utf-8", errors="replace"), target_path, root
+                            )
+                            policy["blocked_references"].extend(css_blocked)
+                            target_path.write_text(cleaned, encoding="utf-8")
+                        else:
+                            target_path.write_bytes(raw)
             for idx, doc in enumerate(spine, 1):
                 target = output / "previews" / f"page-{idx:04d}.png"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 page = root / doc
-                args = [browser, "--headless"]
-                if "firefox" in Path(browser).name:
-                    args.extend(["--window-size", f"{width},{height}", "--screenshot", str(target), page.as_uri()])
-                else:
-                    args.extend([f"--window-size={width},{height}", f"--screenshot={target}", page.as_uri()])
+                sanitized_xhtml, page_blocked = _prepare_isolated_xhtml(page.read_bytes(), page, root)
+                policy["blocked_references"].extend(page_blocked)
+                page.write_bytes(sanitized_xhtml)
+                args, mode = _configure_browser_isolation(
+                    browser, profile_dir, width, height, target, page.as_uri()
+                )
+                policy["browser_mode"] = mode
                 subprocess.run(args, check=True, timeout=30, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if not target.is_file():
                     raise RuntimeError("browser exited without producing a screenshot")
                 captures.append(str(target.relative_to(output)))
+    except AuditError as exc:
+        return {"status": "inconclusive", "reason": str(exc), "captures": captures, "isolation_policy": policy}
     except Exception as exc:
-        return {"status": "inconclusive", "reason": f"Browser rendering failed: {exc}", "captures": captures}
+        return {"status": "inconclusive", "reason": f"Browser rendering failed: {exc}", "captures": captures, "isolation_policy": policy}
     try:
         thumbs = []
         for capture in captures:
@@ -231,8 +427,15 @@ def _render_preview(epub_path: Path, spine: list[str], image_map: dict[str, str]
                 sheet.paste(thumb, (x + (180 - thumb.width) // 2, y))
             sheet.save(output / "contact_sheet.png")
     except Exception as exc:
-        return {"status": "inconclusive", "reason": f"Contact sheet generation failed: {exc}", "captures": captures}
-    return {"status": "approximate", "warning": "Browser rendering is not Kindle firmware or Send to Kindle emulation", "viewport": [width, height], "captures": captures, "contact_sheet": "contact_sheet.png"}
+        return {"status": "inconclusive", "reason": f"Contact sheet generation failed: {exc}", "captures": captures, "isolation_policy": policy}
+    return {
+        "status": "approximate",
+        "warning": "Browser rendering is not Kindle firmware or Send to Kindle emulation",
+        "viewport": [width, height],
+        "captures": captures,
+        "contact_sheet": "contact_sheet.png",
+        "isolation_policy": policy,
+    }
 
 
 def _match_spreads(source: Image.Image, targets: dict[int, Image.Image]):
