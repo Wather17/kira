@@ -9,11 +9,15 @@ from typing import List, Optional, Tuple, Union
 import cv2
 import numpy as np
 from PIL import Image
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 from kira.preprocess import apply_auto_levels
 from kira.resources import AdaptiveResourceGovernor
 from kira.utils import natural_sort_filenames, suppress_stdout_stderr
+
+# Keep a stable handle for tqdm: suppress_stdout_stderr temporarily replaces
+# sys.stderr globally, including while another volume is creating its bar.
+_PROGRESS_STREAM = sys.stderr
 
 try:
     import torch
@@ -628,7 +632,12 @@ class MangaUpscaler:
         return output_path, skipped
 
 
-    def upscale_batch(self, image_paths: List[Path], output_dir: Union[str, Path]) -> List[Path]:
+    def upscale_batch(
+        self,
+        image_paths: List[Path],
+        output_dir: Union[str, Path],
+        label: Optional[str] = None,
+    ) -> List[Path]:
         """Upscale a batch of image files with progress bar and optional multithreaded concurrency."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -642,6 +651,13 @@ class MangaUpscaler:
 
         print(f"[Kira] Processing {len(image_paths)} pages using {self.model_name} (Device: {self.device_str}, FP16: {self.half}, Workers: {self.workers})...")
         results: List[Optional[Tuple[Path, bool]]] = [None] * len(image_paths)
+        description = f"Upscaling {label}" if label else "Upscaling Manga Pages"
+        progress_options = {
+            "unit": "page",
+            "mininterval": 2.0,
+            "leave": False,
+            "file": _PROGRESS_STREAM,
+        }
 
         names = [path.name for path in image_paths]
         if len({name.casefold() for name in names}) != len(names) or names != natural_sort_filenames(names):
@@ -654,13 +670,18 @@ class MangaUpscaler:
         destinations = [output_dir / name for name in names]
 
         if self.workers <= 1:
-            for idx, img_path in enumerate(tqdm(image_paths, desc="Upscaling Manga Pages", unit="page")):
+            for idx, img_path in enumerate(tqdm(image_paths, desc=description, **progress_options)):
                 out_file = destinations[idx]
                 results[idx] = self._upscale_page(img_path, out_file)
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
-            with tqdm(total=len(image_paths), desc="Upscaling Manga Pages (Concurrent)", unit="page") as pbar:
+            concurrent_description = f"{description} (Concurrent)"
+            with tqdm(
+                total=len(image_paths),
+                desc=concurrent_description,
+                **progress_options,
+            ) as pbar:
                 with ThreadPoolExecutor(max_workers=self.workers) as executor:
                     futures = {
                         executor.submit(self._upscale_page, path, destinations[i]): i

@@ -390,10 +390,10 @@ class MangaPipeline:
             governor = self.resource_governor
             with governor.slot():
                 with self._upscaler_pool.acquire(governor=governor) as worker_upscaler:
-                    worker_upscaler.upscale_batch(raw_images, upscaled_dir)
+                    worker_upscaler.upscale_batch(raw_images, upscaled_dir, label=input_path.stem)
                     skipped_ai_pages = worker_upscaler.last_batch_stats["smart_skipped_pages"]
         else:
-            self.upscaler.upscale_batch(raw_images, upscaled_dir)
+            self.upscaler.upscale_batch(raw_images, upscaled_dir, label=input_path.stem)
             skipped_ai_pages = self.upscaler.last_batch_stats["smart_skipped_pages"]
 
         # 3. CPU/Disk stage: ComicInfo preservation, optional upscaled CBZ, KCC/Canvas conversion
