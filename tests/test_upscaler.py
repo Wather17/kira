@@ -1,3 +1,4 @@
+import sys
 from threading import Barrier, Lock
 from time import sleep
 from types import SimpleNamespace
@@ -30,6 +31,60 @@ def test_upscale_preserves_duplicate_names_and_page_order(tmp_path, workers):
     for output, source in zip(outputs, pages):
         with Image.open(output) as result, Image.open(source) as original:
             assert result.tobytes() == original.tobytes()
+
+
+def test_progress_is_labeled_throttled_and_keeps_original_stream_during_suppression(
+    tmp_path, monkeypatch
+):
+    from kira import upscaler as module
+    from kira.utils import suppress_stdout_stderr
+
+    pages = [tmp_path / "Vol_02_page_1.png", tmp_path / "Vol_02_page_2.png"]
+    for page in pages:
+        Image.new("RGB", (8, 8), "white").save(page)
+
+    captured = {}
+
+    class FakeProgress:
+        def __init__(self, iterable=None, total=None, desc=None, **kwargs):
+            captured.update(desc=desc, total=total, **kwargs)
+            self.iterable = iterable
+
+        def __iter__(self):
+            return iter(self.iterable)
+
+        def update(self, amount):
+            captured.setdefault("updates", []).append(amount)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(module, "tqdm", FakeProgress)
+    upscaler = MangaUpscaler(workers=2, smart_upscale_min_dim=0)
+    original_progress_stream = sys.stderr
+    monkeypatch.setattr(module, "_PROGRESS_STREAM", original_progress_stream)
+
+    def fake_upscale_page(source, destination):
+        with suppress_stdout_stderr():
+            captured.setdefault("suppressed_stream", sys.stderr)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+        return destination, False
+
+    upscaler._upscale_page = fake_upscale_page
+    outputs = upscaler.upscale_batch(pages, tmp_path / "out", label="Vol_02")
+
+    assert [path.name for path in outputs] == [path.name for path in pages]
+    assert upscaler.last_batch_stats == {"ai_upscaled_pages": 2, "smart_skipped_pages": 0}
+    assert captured["desc"] == "Upscaling Vol_02 (Concurrent)"
+    assert captured["mininterval"] >= 1.0
+    assert captured["leave"] is False
+    assert captured["file"] is original_progress_stream
+    assert captured["suppressed_stream"] is not original_progress_stream
+    assert captured["updates"] == [1, 1]
 
 
 def test_upscale_serializes_shared_model(tmp_path, monkeypatch):

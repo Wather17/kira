@@ -36,7 +36,7 @@ def _pipeline(*, output_format="CBZ", grayscale=False, keep_cbz=False, auto_merg
     )
     calls = {"upscale": 0}
 
-    def fake_upscale(images, output_dir):
+    def fake_upscale(images, output_dir, label=None):
         calls["upscale"] += 1
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

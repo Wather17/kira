@@ -37,6 +37,21 @@ def _make_cbz(tmp_path: Path, title: str, n_pages: int) -> Path:
     return cbz_input
 
 
+def test_pipeline_labels_upscale_progress_with_volume_stem(tmp_path):
+    volume = _make_cbz(tmp_path, "Volume_07", 1)
+    pipeline = MangaPipeline(device="cpu", output_format="CBZ", scale=1)
+    pipeline.upscaler.upscaler = "FALLBACK"
+
+    with patch.object(
+        pipeline.upscaler,
+        "upscale_batch",
+        wraps=pipeline.upscaler.upscale_batch,
+    ) as upscale:
+        pipeline.process_item(volume, tmp_path / "output")
+
+    assert upscale.call_args.kwargs["label"] == "Volume_07"
+
+
 @pytest.mark.parametrize("format_requested, status", [("CBZ", "ok"), ("EPUB", "fallback")])
 def test_manga_pipeline_end_to_end(format_requested, status):
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -149,7 +164,7 @@ def test_pipeline_keep_extracted_isolates_consecutive_items():
         )
         converted_inputs = []
 
-        def fake_upscale(images, output_dir):
+        def fake_upscale(images, output_dir, label=None):
             output_dir.mkdir(parents=True, exist_ok=True)
             result = []
             for image in images:
@@ -208,7 +223,7 @@ def _make_fake_pipeline(**kwargs):
     defaults.update(kwargs)
     pipeline = MangaPipeline(**defaults)
 
-    def fake_upscale(images, output_dir):
+    def fake_upscale(images, output_dir, label=None):
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         out = []
@@ -450,7 +465,7 @@ def test_pipeline_parallel_gpu_cpu_overlap_serializes_gpu_stage(tmp_path):
     first_in_convert = threading.Event()
     second_entered_upscale = threading.Event()
 
-    def tracked_upscale(images, output_dir):
+    def tracked_upscale(images, output_dir, label=None):
         nonlocal active_gpu, max_active_gpu
         with state_lock:
             active_gpu += 1
@@ -528,7 +543,7 @@ def test_pipeline_multi_volume_gpu_parallel_and_vram_governor_throttling(tmp_pat
     seen_upscaler_ids = set()
     id_lock = threading.Lock()
 
-    def concurrent_upscale(self, images, output_dir):
+    def concurrent_upscale(self, images, output_dir, label=None):
         with id_lock:
             seen_upscaler_ids.add(id(self))
         both_on_gpu.wait(timeout=5)
@@ -581,7 +596,7 @@ def test_pipeline_multi_volume_gpu_parallel_and_vram_governor_throttling(tmp_pat
     lock = threading.Lock()
     entered_count = 0
 
-    def governed_upscale(self, images, output_dir):
+    def governed_upscale(self, images, output_dir, label=None):
         nonlocal entered_count
         with lock:
             idx = entered_count
@@ -678,9 +693,9 @@ def test_pipeline_parallel_resume_and_zip_batch(tmp_path):
     upscale_calls = []
     base_fake = pipeline.upscaler.upscale_batch
 
-    def counting_upscale(images, output_dir):
+    def counting_upscale(images, output_dir, label=None):
         upscale_calls.append(len(images))
-        return base_fake(images, output_dir)
+        return base_fake(images, output_dir, label=label)
 
     pipeline.upscaler.upscale_batch = counting_upscale
 
@@ -710,10 +725,10 @@ def test_pipeline_parallel_records_partial_failure_without_aborting_siblings(tmp
     pipeline = _make_fake_pipeline(parallel_volumes=2, gpu_concurrency=2, adaptive_vram=False)
     base_fake = pipeline.upscaler.upscale_batch
 
-    def failing_upscale(images, output_dir):
+    def failing_upscale(images, output_dir, label=None):
         if "Vol_02_bad" in str(output_dir):
             raise RuntimeError("corrupt volume")
-        return base_fake(images, output_dir)
+        return base_fake(images, output_dir, label=label)
 
     pipeline.upscaler.upscale_batch = failing_upscale
 
