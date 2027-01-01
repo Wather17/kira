@@ -18,7 +18,7 @@
 
 ## ✨ Destaques do Projeto
 
-- 🤖 **Upscaling Inteligente com IA**: Amplia traços finos de mangá e remove artefatos de compressão JPEG usando modelos neurais **Real-ESRGAN** (*RealESRGAN_x4plus_anime_6B*).
+- 🤖 **Upscaling Inteligente com IA**: Amplia traços finos de mangá com modelos neurais. `RealESRGAN_x4plus_anime_6B` é o padrão para uso misto e páginas coloridas (BSD-3-Clause); para scans antigos, combine com `--auto-levels`. `MangaJaNai_2x_1600p` é uma opção P&B digital 2x, somente para uso não comercial (CC BY-NC 4.0). Outros modelos Real-ESRGAN continuam disponíveis.
 - 📚 **Divisão Comercial & Metadados Oficiais**:
   - Consulta automática à API do **MangaDex** e **AniList** para identificar o número oficial de volumes e capítulos da obra.
   - Baixa automaticamente as **capas oficiais em alta definição** de cada volume.

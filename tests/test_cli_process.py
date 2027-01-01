@@ -38,6 +38,21 @@ def test_process_missing_input_returns_nonzero(tmp_path: Path):
     assert "not found" in result.output.lower()
 
 
+def test_model_option_is_available_to_process_and_colab_run():
+    runner = CliRunner()
+    for command in ("process", "colab-run"):
+        result = runner.invoke(cli, [command, "--help"])
+        assert result.exit_code == 0, result.output
+        assert "MangaJaNai_2x_1600p" in result.output
+
+    for command in ("process", "colab-run"):
+        invalid = runner.invoke(cli, [
+            command, "-i", "input.cbz", "-o", "output", "-m", "not-a-model",
+        ])
+        assert invalid.exit_code != 0
+        assert "invalid value" in invalid.output.lower()
+
+
 def test_process_batch_failure_returns_nonzero_and_names_failed_item(tmp_path: Path):
     input_dir = tmp_path / "inputs"
     input_dir.mkdir()

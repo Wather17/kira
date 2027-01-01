@@ -41,7 +41,7 @@ def cli():
 @cli.command(name="process")
 @click.option("-i", "--input", "input_path", required=True, type=str, help="Input CBZ/ZIP file or folder containing manga archives.")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output directory for processed Kindle files.")
-@click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Real-ESRGAN model to use.")
+@click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Upscaler model to use.")
 @click.option("-p", "--profile", default="K11", type=click.Choice(PROFILE_CHOICES), help="Target Kindle model profile.")
 
 @click.option("-f", "--format", "output_format", default="EPUB", type=click.Choice(["EPUB", "CBZ", "KFX", "AZW3", "MOBI"]), help="Output format (EPUB recommended for Send to Kindle).")
@@ -421,7 +421,7 @@ def audit(source_path: Optional[Path], upscaled: Optional[Path], epub: Path, pro
 @click.option("-i", "--input", "input_path", required=True, type=str, help="Input folder/file in Google Drive (e.g. Manga_Inputs).")
 @click.option("-o", "--output", "output_dir", required=True, type=str, help="Output folder in Google Drive (e.g. Kindle_Outputs).")
 @click.option("--gpu", default="L4", show_default=True, type=click.Choice(["T4", "L4", "A100"]), help="Google Colab GPU accelerator type (L4 default; pass --gpu T4 for free tier).")
-@click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Real-ESRGAN model to use.")
+@click.option("-m", "--model", default="RealESRGAN_x4plus_anime_6B", type=click.Choice(list(MODEL_URLS.keys())), help="Upscaler model to use.")
 @click.option("-p", "--profile", default="K11", type=click.Choice(PROFILE_CHOICES), help="Target Kindle profile.")
 
 @click.option("-f", "--format", "output_format", default="EPUB", type=click.Choice(["EPUB", "CBZ", "KFX", "AZW3", "MOBI"]), help="Output format.")

@@ -32,6 +32,16 @@ kira colab-run -i "Manga_Inputs" -o "Kindle_Outputs" --gpu T4
 
 ## Modo 2: Execução Interativa no Navegador ([`Kira_Manga_Pipeline.ipynb`](file:///home/henrique/projetos/kira/Kira_Manga_Pipeline.ipynb))
 
+Na seção **4. Upscale com IA**, o padrão `RealESRGAN_x4plus_anime_6B` é a
+recomendação para uso misto e mantém páginas coloridas. Para scans antigos ou
+lavados, mantenha esse modelo e ative `Auto_Levels_EInk` (equivalente a
+`--auto-levels`); o benchmark usou apenas um proxy sintético JPEG, não um scan
+antigo real. `MangaJaNai_2x_1600p` é uma alternativa especializada para mangá
+P&B digital, tem escala nativa 2x e pode converter páginas coloridas para
+monocromático. Os pesos Real-ESRGAN são BSD-3-Clause; MangaJaNai é CC BY-NC
+4.0 e só pode ser usado para fins não comerciais. Os demais modelos
+Real-ESRGAN permanecem disponíveis por compatibilidade.
+
 Se você preferir uma interface visual em células interativas:
 
 1. Abra o arquivo [`Kira_Manga_Pipeline.ipynb`](file:///home/henrique/projetos/kira/Kira_Manga_Pipeline.ipynb) no [Google Colab Web](https://colab.research.google.com).

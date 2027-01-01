@@ -34,7 +34,7 @@ kira process [OPÇÕES]
 | :--- | :--- | :--- | :--- |
 | `-i, --input` **(Obrigatório)** | `TEXT` | — | Arquivo de entrada (`.cbz`, `.zip`, `.cbr`, `.rar`, `.pdf`) ou pasta contendo volumes/capítulos. |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de destino para os e-books gerados. |
-| `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA (`RealESRGAN_x4plus_anime_6B`, `realesr-animevideov3`, `RealESRGAN_x4plus`). |
+| `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de IA. `RealESRGAN_x4plus_anime_6B` é recomendado para uso misto e páginas coloridas; para scans antigos, combine-o com `--auto-levels`. Os pesos Real-ESRGAN são BSD-3-Clause. `MangaJaNai_2x_1600p` é especializado em mangá P&B digital (2x), CC BY-NC 4.0 — somente uso não comercial. |
 | `--tile` | `INT` | `400` | Tamanho do bloco para processamento por mosaicos (evita estouro de VRAM). `0` usa o preset recomendado da GPU detectada (`detect_gpu_profile()`). |
 | `-p, --profile` | `CHOICE` | `K11` | Perfil do leitor Kindle (`K11` padrão, `KPW5`, `KO`, `KS`, `KV`, `KPW34`, `KPW`, `K34`, `K57`, `OTHER`). Os aliases `KPW3` e `K345` são aceitos por compatibilidade. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato do arquivo final (`EPUB`, `CBZ`, `KFX`). `AZW3`/`MOBI` são mapeados para EPUB com aviso (requisito do Send to Kindle). |
@@ -145,7 +145,7 @@ kira colab-run [OPÇÕES]
 | `-i, --input` **(Obrigatório)** | `TEXT` | — | Pasta/Arquivo de entrada no Google Drive (ex: `Manga_Inputs`). |
 | `-o, --output` **(Obrigatório)** | `TEXT` | — | Pasta de saída no Google Drive (ex: `Kindle_Outputs`). |
 | `--gpu` | `CHOICE` | `L4` | Tipo de acelerador GPU no Colab (`T4`, `L4`, `A100`). Padrão `L4` (24 GB VRAM, Colab Pro / Compute Units); use `--gpu T4` no tier gratuito. |
-| `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo Real-ESRGAN a ser utilizado. |
+| `-m, --model` | `CHOICE` | `RealESRGAN_x4plus_anime_6B` | Modelo de upscale. O padrão Real-ESRGAN preserva cor (BSD-3-Clause); para scans antigos, use também `--auto-levels`. `MangaJaNai_2x_1600p` é P&B digital, escala 2x, CC BY-NC 4.0 (somente uso não comercial). |
 | `-p, --profile` | `CHOICE` | `K11` | Perfil do Kindle. |
 | `-f, --format` | `CHOICE` | `EPUB` | Formato de saída. |
 | `--cropping` | `INT` | `0` | Modo de corte automático do KCC. |
