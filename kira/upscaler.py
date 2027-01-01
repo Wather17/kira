@@ -28,7 +28,7 @@ except Exception:
 
 
 
-# Real-ESRGAN model URLs & configs
+# Model URLs & configs. MangaJaNai is loaded only through spandrel.
 MODEL_URLS = {
     'RealESRGAN_x4plus_anime_6B': {
         'url': 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth',
@@ -44,6 +44,15 @@ MODEL_URLS = {
         'url': 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth',
         'scale': 4,
         'net': 'general'
+    },
+    'MangaJaNai_2x_1600p': {
+        'url': 'https://github.com/hgmzhn/manga-translator-ui/releases/download/v1.9.5/2x_MangaJaNai_1600p_V1_ESRGAN_90k.pth',
+        'scale': 2,
+        'net': 'spandrel_only',
+        'sha256': '6f5923f812dbc5d6aeed727635a21e74cacddce595afe6135cbd95078f6eee44',
+        'license': 'CC BY-NC 4.0',
+        'license_url': 'https://github.com/the-database/MangaJaNai/blob/main/LICENSE',
+        'description': 'P&B digital; 2x; non-commercial use only',
     }
 }
 
@@ -474,7 +483,13 @@ class MangaUpscaler:
                     "Falling back to legacy RealESRGANer."
                 )
 
-        if self.backend in ("auto", "realesrgan") and self.model_name in MODEL_URLS:
+        model_entry = MODEL_URLS.get(self.model_name, {})
+        legacy_nets = {"anime_6b", "anime_v3", "general"}
+        if (
+            self.backend in ("auto", "realesrgan")
+            and self.model_name in MODEL_URLS
+            and model_entry.get("net") in legacy_nets
+        ):
             try:
                 self._load_legacy_realesrgan()
                 return

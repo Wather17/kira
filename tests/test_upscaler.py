@@ -631,6 +631,26 @@ def test_download_weights_validates_optional_sha256(tmp_path, monkeypatch):
         upscaler.download_weights_if_needed()
 
 
+def test_mangajanai_catalog_metadata_and_spandrel_only_loading(monkeypatch):
+    from kira import upscaler as module
+
+    entry = module.MODEL_URLS["MangaJaNai_2x_1600p"]
+    assert entry["scale"] == 2
+    assert entry["sha256"] == "6f5923f812dbc5d6aeed727635a21e74cacddce595afe6135cbd95078f6eee44"
+    assert entry["license"] == "CC BY-NC 4.0"
+
+    upscaler = MangaUpscaler(model_name="MangaJaNai_2x_1600p")
+    calls = []
+    monkeypatch.setattr(upscaler, "_load_spandrel_model", lambda: calls.append("spandrel"))
+    monkeypatch.setattr(upscaler, "_load_legacy_realesrgan", lambda: calls.append("legacy"))
+    monkeypatch.setattr(module, "torch", object())
+    upscaler.download_weights_if_needed = lambda: None
+
+    upscaler._load_model()
+
+    assert calls == ["spandrel"]
+
+
 def test_spandrel_runner_supports_oom_recovery_and_isolation(tmp_path, monkeypatch):
     from kira import upscaler as module
 
