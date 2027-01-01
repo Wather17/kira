@@ -159,6 +159,19 @@ def test_notebook_has_one_fail_fast_bootstrap_with_validation():
     assert "kira.pipeline" in source
     assert "kcc-c2e" in source
     assert "|| true" not in source
+    assert "ThreadPoolExecutor(max_workers=2)" in source
+    assert "executor.submit(install_system_packages)" in source
+    assert "executor.submit(install_python_stack)" in source
+    assert "system_future.result()" in source
+    assert "python_future.result()" in source
+    assert source.index("system_future.result()") < source.index('run_checked([sys.executable, "-m", "pip", "check"]')
+    assert source.index("python_future.result()") < source.index('run_checked([sys.executable, "-m", "pip", "check"]')
+    assert "run_checked(install_command" in source
+    assert source.count("run_checked(install_command") == 1
+    assert '"[drive,kcc]"' in source
+    assert '"jedi>=0.16"' in source
+    assert 'shutil.which("uv")' in source
+    assert '"--system"' in source
 
 
 def test_runtime_dependencies_pin_python313_compatible_basicsr():
@@ -172,11 +185,11 @@ def test_runtime_dependencies_pin_python313_compatible_basicsr():
 
 def test_bootstrap_repairs_colab_ipython_before_strict_dependency_check():
     source = _bootstrap_cells()[0]
-    kcc_install = '"git+https://github.com/ciromattia/kcc.git"'
     jedi_install = '"jedi>=0.16"'
     pip_check = 'run_checked([sys.executable, "-m", "pip", "check"]'
 
-    assert source.index(kcc_install) < source.index(jedi_install) < source.index(pip_check)
+    assert source.index('"[drive,kcc]"') < source.index(jedi_install) < source.index(pip_check)
+    assert source.index("python_future.result()") < source.index(pip_check)
     assert '"Validar dependências Python"' in source
 
 
