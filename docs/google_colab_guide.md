@@ -72,7 +72,7 @@ Para opcionalmente criar um ZIP depois do lote completo, use `--zip-batch` no co
 
 O manifesto e os EPUBs/CBZs finais devem ficar numa pasta do Google Drive montado para sobreviver à perda da VM. Imagens temporárias extraídas/upscaled e pesos do modelo permanecem no runtime. O modo de retomada não torna a gravação no Drive transacional; em caso de arquivo parcial ou estado ilegível, o Kira falha sem substituir a saída. Um lock sem heartbeat por 15 minutos é tratado como abandonado; espere esse prazo depois da perda abrupta do runtime antes de repetir o lote.
 
-O bootstrap deve ser executado uma única vez por ambiente de execução. Em caso de falha, corrija a mensagem exibida e execute novamente em um runtime limpo.
+O bootstrap deve ser executado uma única vez por ambiente de execução. Ele instala pacotes do sistema em paralelo com checkout + uma chamada única para instalar Kira (`[drive,kcc]`) e Jedi; se `uv` já existir, usa `uv pip install --system`, caso contrário usa o `pip` do próprio runtime. As validações começam só após os dois fluxos concluírem. Em caso de falha, corrija a mensagem exibida e execute novamente em um runtime limpo.
 
 O runtime atual do Colab usa Python 3.13. Para evitar a falha `KeyError: '__version__'` durante a instalação do `basicsr` publicado no PyPI, o Kira fixa no `pyproject.toml` e no `requirements.txt` uma revisão compatível do BasicSR. Se a instalação falhar, preserve o stderr completo exibido pelo bootstrap; não substitua a instalação por `pip install --no-deps`.
 
